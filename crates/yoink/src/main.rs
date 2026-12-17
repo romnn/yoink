@@ -277,9 +277,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
     // Under `--untrusted` we never advertise our joined room names over mDNS,
     // so a stranger on the network cannot enumerate them.
     let advertised_rooms = rooms_to_advertise(&config.rooms, effective);
+    // Without mDNS, peers are not found automatically, but the web UI,
+    // rooms and the clipboard still work, so yoink keeps running.
     let (discovery, discovery_rx) =
-        Discovery::start(&device.id, &device.name, port, advertised_rooms)
-            .context("failed to start mDNS peer discovery")?;
+        match Discovery::start(&device.id, &device.name, port, advertised_rooms) {
+            Ok((discovery, discovery_rx)) => (Some(discovery), discovery_rx),
+            Err(err) => {
+                tracing::warn!(error = %err, "mDNS peer discovery is unavailable");
+                // The sender is dropped at once, so the receiver is closed and
+                // never yields an event.
+                let (_, discovery_rx) = mpsc::channel(1);
+                (None, discovery_rx)
+            }
+        };
 
     let peers = Arc::new(parking_lot::RwLock::new(HashMap::new()));
     let settings = Arc::new(parking_lot::RwLock::new(Settings {

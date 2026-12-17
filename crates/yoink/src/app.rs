@@ -232,7 +232,7 @@ pub(crate) struct AppChannels {
     pub clipboard: mpsc::Receiver<ClipboardEvent>,
     /// Merged per-scope doc updates (and lag signals) from the forwarders.
     pub doc: mpsc::Receiver<DocEvent>,
-    /// mDNS peer found/lost events.
+    /// mDNS peer found/lost events; closed when discovery is unavailable.
     pub discovery: mpsc::Receiver<DiscoveryEvent>,
     /// Per-scope peer connect/disconnect events from sync.
     pub sync: mpsc::Receiver<SyncEvent>,
@@ -255,7 +255,8 @@ pub(crate) struct App {
     /// `--untrusted`, so a stranger on the network cannot enumerate our rooms.
     pub advertise_rooms: bool,
     pub sync: Arc<SyncManager>,
-    pub discovery: Discovery,
+    /// The mDNS session, `None` when its sockets could not be set up.
+    pub discovery: Option<Discovery>,
     pub peers: Arc<parking_lot::RwLock<HashMap<String, PeerView>>>,
     pub settings: Arc<parking_lot::RwLock<yoink_server::Settings>>,
     /// Mirror of the joined room names for the server (UI reads it); the
@@ -290,6 +291,8 @@ impl App {
                 // The loop holds a sender (`doc_events_tx`), so this channel
                 // can never close from under the select.
                 Some(event) = ch.doc.recv() => self.on_doc_event(event),
+                // Closed when discovery is unavailable, so this arm never
+                // matches then.
                 Some(event) = ch.discovery.recv() => self.on_discovery(event),
                 Some(event) = ch.sync.recv() => self.on_sync(&event),
                 Some(command) = ch.command.recv() => self.on_command(command),
@@ -311,7 +314,9 @@ impl App {
             self.config_dirty = true;
             tracing::error!(error = %err, "in-flight config write failed during shutdown");
         }
-        self.discovery.shutdown();
+        if let Some(discovery) = &self.discovery {
+            discovery.shutdown();
+        }
         if self.config_dirty
             && let Err(err) = self.config.save(&self.config_dir)
         {
@@ -577,7 +582,9 @@ impl App {
         } else {
             &[]
         };
-        self.discovery.set_rooms(rooms);
+        if let Some(discovery) = &self.discovery {
+            discovery.set_rooms(rooms);
+        }
     }
 
     fn persist_config(&mut self) {
