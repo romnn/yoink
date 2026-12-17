@@ -143,32 +143,35 @@ async fn dial_loop(
                 () = tokio::time::sleep(delay) => {}
             }
         }
-        let Some(manager) = manager.upgrade() else {
-            return;
+        // The manager is held only for one attempt, never across the wait
+        // before the next.
+        let outcome = {
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            let Some(peer) = manager.dial_target(&peer_id, &scope) else {
+                manager.remove_dialer_entry(&peer_id, &scope, generation);
+                return;
+            };
+            let stream = tokio::select! {
+                // Cancellation means our registry entry is already gone;
+                // nothing to clean up.
+                () = cancelled(&mut cancel) => return,
+                stream = try_connect(&peer) => stream,
+            };
+            match stream {
+                Some(stream) => Some(
+                    manager
+                        .run_connection(
+                            PeerSocket::Outbound(Box::new(stream)),
+                            Some(scope.clone()),
+                            Some(generation),
+                        )
+                        .await,
+                ),
+                None => None,
+            }
         };
-        let Some(peer) = manager.dial_target(&peer_id, &scope) else {
-            manager.remove_dialer_entry(&peer_id, &scope, generation);
-            return;
-        };
-        let stream = tokio::select! {
-            // Cancellation means our registry entry is already gone; nothing
-            // to clean up.
-            () = cancelled(&mut cancel) => return,
-            stream = try_connect(&peer) => stream,
-        };
-        let outcome = match stream {
-            Some(stream) => Some(
-                manager
-                    .run_connection(
-                        PeerSocket::Outbound(Box::new(stream)),
-                        Some(scope.clone()),
-                        Some(generation),
-                    )
-                    .await,
-            ),
-            None => None,
-        };
-        drop(manager);
         match outcome {
             Some(ConnectionOutcome::Established) => {
                 // The peer had accepted us, so this was a real connection

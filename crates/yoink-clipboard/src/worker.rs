@@ -128,8 +128,8 @@ mod tests {
     /// leave the flag false.
     #[test]
     fn worker_exit_flips_available_to_false() {
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
-        drop(cmd_tx);
+        // The sender is dropped at once, so the worker finds the command channel closed.
+        let (_, cmd_rx) = std::sync::mpsc::channel::<Command>();
         let (event_tx, _event_rx) = tokio::sync::mpsc::channel(1);
         let (init_tx, _init_rx) = std::sync::mpsc::channel();
         let available = Arc::new(AtomicBool::new(true));

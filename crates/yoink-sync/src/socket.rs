@@ -38,10 +38,9 @@ impl PeerSocket {
                 .await
                 .map_err(|err| err.to_string()),
         };
-        result.map_err(|err| {
-            tracing::debug!(%err, "websocket send failed");
-            SocketClosed
-        })
+        result
+            .inspect_err(|err| tracing::debug!(%err, "websocket send failed"))
+            .map_err(|_| SocketClosed)
     }
 
     /// Keepalive probe. The peer's websocket layer answers with a pong, which
@@ -57,10 +56,9 @@ impl PeerSocket {
                 .await
                 .map_err(|err| err.to_string()),
         };
-        result.map_err(|err| {
-            tracing::debug!(%err, "websocket ping failed");
-            SocketClosed
-        })
+        result
+            .inspect_err(|err| tracing::debug!(%err, "websocket ping failed"))
+            .map_err(|_| SocketClosed)
     }
 
     /// Next inbound websocket traffic. Pings are answered by the websocket
