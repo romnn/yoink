@@ -770,24 +770,27 @@ mod tests {
     async fn forwarder_tags_updates_with_their_scope() {
         let (events_tx, mut events_rx) = mpsc::channel(8);
         let scope = Scope::room("attic");
-        let doc = ClipDoc::new();
-        let forwarder = spawn_doc_forwarder(scope.clone(), &doc, events_tx);
+        let forwarder = {
+            let doc = ClipDoc::new();
+            let forwarder = spawn_doc_forwarder(scope.clone(), &doc, events_tx);
 
-        doc.add_entry(&device("d1"), "hello".into());
-        match events_rx.recv().await.expect("forwarder is alive") {
-            DocEvent::Update {
-                scope: event_scope,
-                update,
-            } => {
-                assert_eq!(event_scope, scope);
-                assert!(update.origin.is_none(), "local add carries no origin");
+            doc.add_entry(&device("d1"), "hello".into());
+            match events_rx.recv().await.expect("forwarder is alive") {
+                DocEvent::Update {
+                    scope: event_scope,
+                    update,
+                } => {
+                    assert_eq!(event_scope, scope);
+                    assert!(update.origin.is_none(), "local add carries no origin");
+                }
+                DocEvent::Lagged => panic!("no lag expected"),
             }
-            DocEvent::Lagged => panic!("no lag expected"),
-        }
+            forwarder
+        };
 
-        // Dropping the doc closes its broadcast stream, which ends the
-        // forwarder — the same way leaving a room would after the abort.
-        drop(doc);
+        // The doc is dropped with its block, which closes its broadcast
+        // stream and ends the forwarder — the same way leaving a room would
+        // after the abort.
         forwarder.await.expect("forwarder exits cleanly");
     }
 

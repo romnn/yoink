@@ -617,9 +617,8 @@ async fn silent_peer_is_hung_up_after_idle_timeout() {
         a.manager.connected(&Scope::Devices).is_empty()
     })
     .await;
-    // Only now may the client socket be dropped; otherwise the server would
-    // see a clean close instead of silence.
-    drop(client);
+    // The client socket stays open until the test returns; dropping it
+    // earlier would let the server see a clean close instead of silence.
 }
 
 #[tokio::test(flavor = "multi_thread")]

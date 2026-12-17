@@ -840,11 +840,11 @@ mod tests {
         assert!(!without_svg_ns.contains("http://"));
         assert!(!INDEX_HTML.contains("https://"));
         let without_own_asset =
-            INDEX_HTML.replace("<script src=\"/assets/idiomorph.js\"></script>", "");
+            INDEX_HTML.replace(r#"<script src="/assets/idiomorph.js"></script>"#, "");
         assert!(!without_own_asset.contains("<script src"));
         for link in INDEX_HTML.split("<link ").skip(1) {
             assert!(
-                link.starts_with("rel=\"icon\" href=\"data:image/svg+xml,"),
+                link.starts_with(r#"rel="icon" href="data:image/svg+xml,"#),
                 "non-inline <link> found: {}",
                 &link[..link.len().min(80)]
             );
@@ -855,7 +855,7 @@ mod tests {
     fn index_html_has_an_inline_favicon() {
         // Without a favicon every browser logs a 404 for /favicon.ico. The
         // color is a fixed hex because favicons do not inherit currentColor.
-        assert!(INDEX_HTML.contains("<link rel=\"icon\" href=\"data:image/svg+xml,"));
+        assert!(INDEX_HTML.contains(r#"<link rel="icon" href="data:image/svg+xml,"#));
         assert!(INDEX_HTML.contains("%237c8cff"));
     }
 }

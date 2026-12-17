@@ -451,12 +451,14 @@ impl SyncManager {
     /// inbound HELLOs for the room are refused until it is joined again.
     pub fn leave_room(&self, name: &str) {
         let scope = Scope::room(name);
-        let (fan_out, dialers, connections) = {
+        let (dialers, connections) = {
             let mut state = self.state.lock();
             if !state.joined.remove(name) {
                 return;
             }
-            let fan_out = state.fan_outs.remove(&scope);
+            // Dropping the watch sender closes the channel, which the fan-out
+            // task treats as cancellation.
+            state.fan_outs.remove(&scope);
             let dialer_keys: Vec<ConnKey> = state
                 .dialers
                 .keys()
@@ -477,11 +479,8 @@ impl SyncManager {
                 .into_iter()
                 .filter_map(|key| state.connections.remove(&key).map(|conn| (key, conn)))
                 .collect();
-            (fan_out, dialers, connections)
+            (dialers, connections)
         };
-        // Dropping the watch sender closes the channel, which the fan-out
-        // task treats as cancellation.
-        drop(fan_out);
         for dialer in dialers {
             let _ = dialer.cancel.send(());
         }

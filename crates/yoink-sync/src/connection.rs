@@ -412,10 +412,10 @@ fn handle_frame(doc: &ClipDoc, peer_id: &str, payload: &[u8]) -> Result<Option<V
         Ok(Frame::SyncStep2(update) | Frame::Update(update)) => doc
             .apply_update(&update, Some(peer_id))
             .map(|()| None)
-            .map_err(|err| {
+            .inspect_err(|err| {
                 tracing::warn!(peer = %peer_id, %err, "bad update; dropping connection");
-                Hangup
-            }),
+            })
+            .map_err(|_| Hangup),
         Err(err) => {
             tracing::warn!(peer = %peer_id, %err, "undecodable frame; dropping connection");
             Err(Hangup)
