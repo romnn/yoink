@@ -84,6 +84,11 @@ use crate::app::{App, AppChannels};
 use crate::config::Config;
 use crate::remote_ui::RemoteUi;
 
+// musl's own allocator serializes every allocation and holds on to freed memory.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// A zero-setup shared clipboard for your LAN.
 #[derive(Debug, Parser)]
 #[command(name = "yoink", version, about)]

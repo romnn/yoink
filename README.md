@@ -1,17 +1,38 @@
-# yoink
+<h1 align="center">yoink</h1>
 
-A zero-setup shared clipboard for your local network.
+<p align="center">A zero-setup shared clipboard for your local network.</p>
+
+<p align="center">
+  <a href="https://github.com/romnn/yoink/actions/workflows/build.yaml"
+    ><img
+      alt="build status"
+      src="https://img.shields.io/github/actions/workflow/status/romnn/yoink/build.yaml?branch=main&label=build"
+  /></a>
+  <a href="https://github.com/romnn/yoink/actions/workflows/test.yaml"
+    ><img
+      alt="test status"
+      src="https://img.shields.io/github/actions/workflow/status/romnn/yoink/test.yaml?branch=main&label=test"
+  /></a>
+  <a href="https://deps.rs/repo/github/romnn/yoink"
+    ><img alt="dependency status" src="https://deps.rs/repo/github/romnn/yoink/status.svg"
+  /></a>
+</p>
 
 Run `yoink` on two machines in the same WLAN/LAN (say, a MacBook and a Linux
 box), open the local web UI on each, and share text between them. No server,
 no account, no pairing dance by default: devices find each other via mDNS,
 trust the LAN, and the in-memory shared history converges through a CRDT.
 
+## Install
+
+```sh
+# From source, which compiles it and takes a few minutes
+cargo install --locked --git https://github.com/romnn/yoink yoink
+```
+
 ## Quick start
 
 ```sh
-cargo install --path crates/yoink   # or: cargo run -p yoink
-
 yoink                # serves the UI on http://localhost:7679
 yoink --no-open      # same, but does not open the browser for you
 ```
