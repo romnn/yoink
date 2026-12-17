@@ -154,8 +154,6 @@ impl Discovery {
         port: u16,
         rooms: &[String],
     ) -> Result<(Self, mpsc::Receiver<DiscoveryEvent>), DiscoveryError> {
-        let daemon = ServiceDaemon::new()?;
-
         let short_id: String = device_id.chars().take(8).collect();
         let instance_name = format!("{device_name}-{short_id}");
         // mdns-sd requires a hostname ending in ".local."; derive a unique,
@@ -171,9 +169,22 @@ impl Discovery {
         };
         let service = registration.service_info(rooms)?;
         let fullname = service.get_fullname().to_string();
-        daemon.register(service)?;
 
-        let browse_rx = daemon.browse(SERVICE_TYPE)?;
+        let daemon = ServiceDaemon::new()?;
+        // The daemon thread and its sockets live until it is told to exit, so
+        // a setup step that fails once it runs must stop it before returning.
+        let browse_rx = match daemon
+            .register(service)
+            .and_then(|()| daemon.browse(SERVICE_TYPE))
+        {
+            Ok(browse_rx) => browse_rx,
+            Err(err) => {
+                if let Err(shutdown_err) = daemon.shutdown() {
+                    tracing::debug!(error = %shutdown_err, "mDNS daemon shutdown request failed");
+                }
+                return Err(err.into());
+            }
+        };
         let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let bridge = tokio::spawn(bridge_events(browse_rx, tx, device_id.to_string()));
 
