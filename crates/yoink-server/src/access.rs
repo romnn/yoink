@@ -1,8 +1,6 @@
 //! Access control for the web UI and API, which is every route except `/sync`.
 //!
-//! A request a browser may have made on behalf of another website is refused first; the
-//! `same_origin` module explains how that is told apart.
-//! After that, clients on this machine always pass.
+//! Clients on this machine always pass.
 //! Other devices pass only as [`UiAccess`] allows: never, with the secret token, or always.
 //!
 //! A remote browser proves the token once by opening a link carrying `?token=`.
@@ -17,8 +15,6 @@ use axum::response::{IntoResponse, Response};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-
-use crate::same_origin;
 
 /// Query parameter a remote link carries the token in.
 const TOKEN_QUERY_KEY: &str = "token";
@@ -167,10 +163,6 @@ pub(crate) async fn guard_ui(
     let Some(client) = client_addr(&request) else {
         return missing_connect_info(&request);
     };
-    if let Some(reason) = same_origin::rejection(&request) {
-        tracing::debug!(%client, path = %request.uri().path(), reason, "rejected possibly cross-site request");
-        return forbidden(reason);
-    }
     if is_loopback(&client) {
         return next.run(request).await;
     }
