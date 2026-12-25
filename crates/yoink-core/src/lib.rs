@@ -28,16 +28,12 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// entries are pruned from the front of the CRDT array.
 pub const MAX_HISTORY: u32 = 200;
 
-/// Most bytes the shared history may take once encoded for a peer.
-///
-/// Older entries are pruned to stay within it, so a full history always fits into one sync
-/// frame.
-/// A deletion reaches every device, so devices with different limits would all end up with
-/// the smallest one.
+/// Most bytes the shared history may take once encoded for a peer, so that it always fits into
+/// one sync frame.
 pub const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Most bytes of text in one entry, well below [`MAX_HISTORY_BYTES`] so that a single large
-/// copy cannot push out the whole history.
+/// Most bytes of text a device may add as one entry, so that a single large copy cannot push out
+/// the whole history.
 pub const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Identity a peer announces over the wire: who is sending updates and how to

@@ -56,7 +56,9 @@ The CRDT array keeps a capped in-memory history (200 entries, 8 MiB encoded)
 while the process runs — that is what makes sync robust across disconnects
 during a session. `ClipDoc` alone enforces both limits, for local entries and
 remote updates alike, and the sync frame limit is derived from the byte limit,
-so a full history always fits into one frame. The UI presents a flat **Shared** list for devices and rooms. There
+so a full history always fits into one frame. Of the 8 MiB, entries may take 5.
+What pruning cannot remove, such as the records of deleted entries, has a limit
+of its own, so it never costs entries their room. The UI presents a flat **Shared** list for devices and rooms. There
 is no "current clipboard" card anymore: in manual and auto-share modes,
 entries are things you may copy deliberately; only `mirror` writes received
 entries to the OS clipboard automatically.

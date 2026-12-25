@@ -1,4 +1,4 @@
-use crate::{ClipEntry, DeviceInfo, MAX_ENTRY_BYTES, MAX_HISTORY, MAX_HISTORY_BYTES};
+use crate::{ClipEntry, DeviceInfo, MAX_ENTRY_BYTES, MAX_HISTORY};
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -27,8 +27,8 @@ pub enum DocError {
     /// The update decoded but yrs rejected it during integration.
     #[error("failed to apply update: {0}")]
     Apply(#[from] yrs::error::UpdateError),
-    /// The update holds more than [`MAX_HISTORY_BYTES`] of data that pruning old entries
-    /// cannot remove.
+    /// The update would leave too much in the history that is not entries, which pruning never
+    /// removes.
     #[error("update does not fit into the history")]
     TooLarge,
 }
@@ -41,13 +41,30 @@ pub struct EntryTooLarge {
     pub size: usize,
 }
 
+/// Most bytes the entries may take together; older ones are pruned to stay within it.
+///
+/// A deletion reaches every device, so devices with different limits would all end up with the
+/// smallest one.
+const MAX_ENTRIES_BYTES: usize = 5 * 1024 * 1024;
+
+/// Most bytes the rest of the history may take: records of deleted entries, updates that wait
+/// for an earlier one, and whatever else a peer may put into a document.
+///
+/// Pruning cannot remove any of it, so it has a limit of its own and never takes the room of
+/// entries.
+/// An update that waits can hold an entry of the largest size.
+///
+/// Together with [`MAX_ENTRIES_BYTES`] this stays below [`crate::MAX_HISTORY_BYTES`] by more than
+/// the few bytes that link one entry to the next.
+const MAX_OTHER_BYTES: usize = MAX_ENTRY_BYTES + 512 * 1024;
+
 /// Key the update observer is registered under; it lives as long as the doc.
 const UPDATE_OBSERVER_KEY: &str = "yoink-update-broadcast";
 
 /// Thread-safe wrapper around the shared clipboard yrs document.
 ///
-/// The history stays within [`MAX_HISTORY`] entries and [`MAX_HISTORY_BYTES`] encoded bytes
-/// whichever way content enters it.
+/// The history stays within [`MAX_HISTORY`] entries and [`crate::MAX_HISTORY_BYTES`] encoded
+/// bytes, whichever way content enters it.
 ///
 /// All access goes through an internal mutex because yrs transactions demand
 /// exclusive access to the document store (concurrent `transact_mut` calls
@@ -86,30 +103,53 @@ impl DocState {
         Ok(())
     }
 
-    /// Remove the oldest entries until the history is within its limits.
+    /// Remove the oldest entries until the others are within their limits.
     ///
     /// This is a transaction of its own, without an origin: within the one that applied a
     /// remote update, the deletions would count as the sender's and never be sent back to it.
     fn prune(&self) {
-        let mut excess_bytes = self.encode().len().saturating_sub(MAX_HISTORY_BYTES);
         let mut txn = self.doc.transact_mut();
-        let excess_entries = self.entries.len(&txn).saturating_sub(MAX_HISTORY);
-        let mut remove = 0;
-        for entry in self.entries.iter(&txn) {
-            if remove >= excess_entries && excess_bytes == 0 {
+        let sizes: Vec<usize> = self
+            .entries
+            .iter(&txn)
+            .map(|out| encoded_len(&out))
+            .collect();
+        let mut room = MAX_ENTRIES_BYTES;
+        let mut kept = 0;
+        for size in sizes.into_iter().rev() {
+            let Some(rest) = room.checked_sub(size).filter(|_| kept < MAX_HISTORY) else {
                 break;
-            }
-            remove += 1;
-            // yrs keeps a record of a few bytes for a deleted entry, less than the ids and
-            // names that go with the text.
-            let freed_bytes = match entry {
-                Out::Any(any) => ClipEntry::from_any(&any).map_or(0, |entry| entry.text.len()),
-                _ => 0,
             };
-            excess_bytes = excess_bytes.saturating_sub(freed_bytes);
+            room = rest;
+            kept += 1;
         }
-        self.entries.remove_range(&mut txn, 0, remove);
+        let excess = self.entries.len(&txn) - kept;
+        self.entries.remove_range(&mut txn, 0, excess);
     }
+
+    /// How many bytes of the encoded history are not entries.
+    /// Removes all entries to find out, so this is for copies only.
+    fn into_other_bytes(self) -> usize {
+        {
+            let mut txn = self.doc.transact_mut();
+            let len = self.entries.len(&txn);
+            self.entries.remove_range(&mut txn, 0, len);
+        }
+        self.encode().len()
+    }
+}
+
+/// Encoded size of an item of the history.
+///
+/// Entries are plain values.
+/// Anything else was not put there by yoink and counts as larger than there is room for.
+fn encoded_len(item: &Out) -> usize {
+    let Out::Any(value) = item else {
+        return usize::MAX;
+    };
+    let mut encoded = Vec::new();
+    value.encode(&mut encoded);
+    encoded.len()
 }
 
 impl ClipDoc {
@@ -238,16 +278,14 @@ impl ClipDoc {
     ///
     /// Returns [`DocError::Decode`] if `update` is not a valid lib0 v1 update,
     /// [`DocError::Apply`] if yrs rejects it during integration, or [`DocError::TooLarge`] if
-    /// the history could not be brought back within its limits. The history is unchanged then.
+    /// it holds too much that is not entries. The history is unchanged then.
     pub fn apply_update(&self, update: &[u8], origin: Option<&str>) -> Result<(), DocError> {
         let state = self.state.lock();
-        // yrs cannot take an update back, and one can hold data that pruning never reaches, such
-        // as a second array. So a copy shows first whether the result fits.
+        // yrs cannot take an update back, so a copy shows first what this one would leave behind.
         let copy = DocState::new();
         copy.apply(&state.encode(), None)?;
         copy.apply(update, None)?;
-        copy.prune();
-        if copy.encode().len() > MAX_HISTORY_BYTES {
+        if copy.into_other_bytes() > MAX_OTHER_BYTES {
             return Err(DocError::TooLarge);
         }
         state.apply(update, origin)?;
@@ -276,6 +314,7 @@ impl Default for ClipDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MAX_HISTORY_BYTES;
 
     fn device(id: &str) -> DeviceInfo {
         DeviceInfo {
@@ -354,7 +393,7 @@ mod tests {
             doc.add_entry(&device("d1"), text_of(&i.to_string(), MAX_ENTRY_BYTES))
                 .unwrap();
         }
-        assert_eq!(labels(&doc), ["3", "4", "5"]);
+        assert_eq!(labels(&doc), ["4", "5"]);
         assert!(doc.snapshot().len() <= MAX_HISTORY_BYTES);
     }
 
@@ -393,7 +432,7 @@ mod tests {
 
         sync(&a, &b);
         assert_eq!(a.entries(), b.entries());
-        assert_eq!(a.entries().len(), 3);
+        assert_eq!(a.entries().len(), 2);
     }
 
     /// The count limit holds for entries another device adds, too.
@@ -409,25 +448,59 @@ mod tests {
         assert_eq!(u32::try_from(b.entries().len()).unwrap(), MAX_HISTORY);
     }
 
-    /// Data outside the entry list cannot be pruned, so an update full of it must not get in.
+    /// An update with `size` bytes outside the entry list, where pruning cannot reach them.
+    fn hidden_data(size: usize) -> Vec<u8> {
+        let doc = Doc::new();
+        let hidden = doc.get_or_insert_array("something-else");
+        hidden.push_back(&mut doc.transact_mut(), text_of("", size));
+        doc.transact()
+            .encode_state_as_update_v1(&StateVector::default())
+    }
+
     #[test]
     fn an_update_that_pruning_cannot_shrink_is_refused() {
         let doc = ClipDoc::new();
         doc.add_entry(&device("d1"), "kept".into()).unwrap();
 
-        let other = Doc::new();
-        let hidden = other.get_or_insert_array("something-else");
-        hidden.push_back(&mut other.transact_mut(), text_of("", MAX_HISTORY_BYTES));
-        let update = other
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-
         let before = doc.snapshot();
         assert!(matches!(
-            doc.apply_update(&update, Some("peer")),
+            doc.apply_update(&hidden_data(MAX_OTHER_BYTES), Some("peer")),
             Err(DocError::TooLarge)
         ));
         assert_eq!(doc.snapshot(), before);
+    }
+
+    /// As much hidden data as may get in still leaves the entries all of their room.
+    #[test]
+    fn hidden_data_does_not_push_out_entries() {
+        let doc = ClipDoc::new();
+        for label in ["1", "2"] {
+            doc.add_entry(&device("d1"), text_of(label, MAX_ENTRY_BYTES))
+                .unwrap();
+        }
+        doc.apply_update(&hidden_data(MAX_OTHER_BYTES - 1000), Some("peer"))
+            .unwrap();
+        doc.add_entry(&device("d1"), "3".into()).unwrap();
+        assert_eq!(labels(&doc), ["1", "2", "3"]);
+        assert!(doc.snapshot().len() <= MAX_HISTORY_BYTES);
+    }
+
+    /// A live update can overtake the history it builds on, and has to wait even if its entry
+    /// is as large as entries get.
+    #[test]
+    fn a_large_entry_can_wait_for_an_earlier_update() {
+        let a = ClipDoc::new();
+        let mut updates = a.subscribe();
+        a.add_entry(&device("a"), "first".into()).unwrap();
+        a.add_entry(&device("a"), text_of("second", MAX_ENTRY_BYTES))
+            .unwrap();
+        let first = updates.try_recv().unwrap().update;
+        let second = updates.try_recv().unwrap().update;
+
+        let b = ClipDoc::new();
+        b.apply_update(&second, Some("a")).unwrap();
+        b.apply_update(&first, Some("a")).unwrap();
+        assert_eq!(labels(&b), ["first", "second"]);
     }
 
     #[test]

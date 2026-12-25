@@ -750,19 +750,25 @@ function flash(key, label) {
   }, 1200);
 }
 
+function showShareError(message) {
+  const error = document.getElementById("share-error");
+  error.hidden = message === "";
+  error.textContent = message;
+}
+
 function share() {
   const text = shareText.value;
   if (text.trim() === "") return;
   post({ cmd: "add_entry", text, scope: SCOPE_STR }).then((res) => {
-    const error = document.getElementById("share-error");
-    error.hidden = res.ok;
-    error.textContent = res.status === 413 ? "too large to share" : "could not share";
     if (res.ok) {
+      showShareError("");
       shareText.value = "";
       autoGrow();
       shareText.focus();
+    } else {
+      showShareError(res.status === 413 ? "too large to share" : "could not share");
     }
-  }).catch(() => {});
+  }).catch(() => showShareError("could not share"));
 }
 
 function autoGrow() {
