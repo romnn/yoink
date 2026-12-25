@@ -2,16 +2,19 @@
 //! one binary-frame interface so the connection logic is role-agnostic.
 
 use axum::extract::ws;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+type OutboundStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
 /// The connection is unusable; the caller should drop it.
 #[derive(Debug)]
 pub(crate) struct SocketClosed;
 
-/// What [`PeerSocket::recv`] produced.
+/// What [`PeerStream::recv`] produced.
 pub(crate) enum Incoming {
     /// A binary protocol frame.
     Frame(Vec<u8>),
@@ -21,19 +24,49 @@ pub(crate) enum Incoming {
     Activity,
 }
 
-pub(crate) enum PeerSocket {
-    Inbound(Box<ws::WebSocket>),
-    Outbound(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+/// A peer connection as its two directions, so that one can be driven while the other waits
+/// on the peer.
+pub(crate) struct PeerSocket {
+    pub(crate) sink: PeerSink,
+    pub(crate) stream: PeerStream,
+}
+
+pub(crate) enum PeerSink {
+    Inbound(SplitSink<ws::WebSocket, ws::Message>),
+    Outbound(SplitSink<OutboundStream, WsMessage>),
+}
+
+pub(crate) enum PeerStream {
+    Inbound(SplitStream<ws::WebSocket>),
+    Outbound(SplitStream<OutboundStream>),
 }
 
 impl PeerSocket {
+    pub(crate) fn inbound(socket: ws::WebSocket) -> Self {
+        let (sink, stream) = socket.split();
+        Self {
+            sink: PeerSink::Inbound(sink),
+            stream: PeerStream::Inbound(stream),
+        }
+    }
+
+    pub(crate) fn outbound(socket: OutboundStream) -> Self {
+        let (sink, stream) = socket.split();
+        Self {
+            sink: PeerSink::Outbound(sink),
+            stream: PeerStream::Outbound(stream),
+        }
+    }
+}
+
+impl PeerSink {
     pub(crate) async fn send(&mut self, frame: Vec<u8>) -> Result<(), SocketClosed> {
         let result = match self {
-            PeerSocket::Inbound(socket) => socket
+            PeerSink::Inbound(sink) => sink
                 .send(ws::Message::Binary(frame.into()))
                 .await
                 .map_err(|err| err.to_string()),
-            PeerSocket::Outbound(stream) => stream
+            PeerSink::Outbound(sink) => sink
                 .send(WsMessage::Binary(frame.into()))
                 .await
                 .map_err(|err| err.to_string()),
@@ -44,14 +77,14 @@ impl PeerSocket {
     }
 
     /// Keepalive probe. The peer's websocket layer answers with a pong, which
-    /// [`PeerSocket::recv`] reports as [`Incoming::Activity`].
+    /// [`PeerStream::recv`] reports as [`Incoming::Activity`].
     pub(crate) async fn send_ping(&mut self) -> Result<(), SocketClosed> {
         let result = match self {
-            PeerSocket::Inbound(socket) => socket
+            PeerSink::Inbound(sink) => sink
                 .send(ws::Message::Ping(Vec::new().into()))
                 .await
                 .map_err(|err| err.to_string()),
-            PeerSocket::Outbound(stream) => stream
+            PeerSink::Outbound(sink) => sink
                 .send(WsMessage::Ping(Vec::new().into()))
                 .await
                 .map_err(|err| err.to_string()),
@@ -61,13 +94,32 @@ impl PeerSocket {
             .map_err(|_| SocketClosed)
     }
 
+    /// Best-effort close notification; failures are irrelevant at this point.
+    pub(crate) async fn close(mut self) {
+        let result = match &mut self {
+            PeerSink::Inbound(sink) => sink
+                .send(ws::Message::Close(None))
+                .await
+                .map_err(|err| err.to_string()),
+            PeerSink::Outbound(sink) => sink
+                .send(WsMessage::Close(None))
+                .await
+                .map_err(|err| err.to_string()),
+        };
+        if let Err(err) = result {
+            tracing::debug!(%err, "websocket close failed");
+        }
+    }
+}
+
+impl PeerStream {
     /// Next inbound websocket traffic. Pings are answered by the websocket
     /// layers themselves; they (and pongs and stray text) are surfaced as
     /// [`Incoming::Activity`] so the caller can track liveness. `None` means
     /// the connection ended (close frame, stream end, or read error).
     pub(crate) async fn recv(&mut self) -> Option<Incoming> {
         match self {
-            PeerSocket::Inbound(socket) => match socket.recv().await? {
+            PeerStream::Inbound(stream) => match stream.next().await? {
                 Ok(ws::Message::Binary(payload)) => Some(Incoming::Frame(payload.to_vec())),
                 Ok(ws::Message::Close(_)) => None,
                 Ok(_) => Some(Incoming::Activity),
@@ -76,7 +128,7 @@ impl PeerSocket {
                     None
                 }
             },
-            PeerSocket::Outbound(stream) => match stream.next().await? {
+            PeerStream::Outbound(stream) => match stream.next().await? {
                 Ok(WsMessage::Binary(payload)) => Some(Incoming::Frame(payload.to_vec())),
                 Ok(WsMessage::Close(_)) => None,
                 Ok(_) => Some(Incoming::Activity),
@@ -85,18 +137,6 @@ impl PeerSocket {
                     None
                 }
             },
-        }
-    }
-
-    /// Best-effort close notification; failures are irrelevant at this point.
-    pub(crate) async fn close(mut self) {
-        match &mut self {
-            PeerSocket::Inbound(socket) => {
-                let _ = socket.send(ws::Message::Close(None)).await;
-            }
-            PeerSocket::Outbound(stream) => {
-                let _ = stream.close(None).await;
-            }
         }
     }
 }

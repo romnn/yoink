@@ -83,10 +83,6 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.23.3", features = ["v4", "serde"] }
 x11rb = "0.13.2"
-# The `sync` feature swaps yrs' Rc-based internals for Arc so Doc and
-# Subscription are Send + Sync — required everywhere ClipDoc crosses task
-# boundaries (sync manager, axum state, app loop spawns).
-yrs = { version = "0.28.0", features = ["sync"] }
 
 [workspace.metadata.cargo-fc]
 install_missing_targets = true

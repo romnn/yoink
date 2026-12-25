@@ -1,17 +1,31 @@
 use crate::DeviceInfo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
-use yrs::{Any, Number};
+use thiserror::Error;
 
-/// A single clipboard item in the shared history. Entries are immutable once
-/// created, which is why they are stored as plain `Any` values in the CRDT
-/// array instead of nested shared types.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Largest [`ClipEntry::size`] an entry may have.
+pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
+
+/// An entry is larger than [`MAX_ENTRY_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("entry is larger than {MAX_ENTRY_BYTES} bytes")]
+pub struct TooLarge;
+
+/// A single clipboard item in the shared history, immutable once created.
+///
+/// Entries compare by all of their fields in declaration order, so [`ClipEntry::seq`] decides
+/// first and two entries are equal only when they are the same in full.
+/// That total order is what lets every device keep the same entries of a history.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ClipEntry {
+    /// Place in the history's order: one more than the newest entry its device held when it
+    /// created this one.
+    pub seq: u64,
     /// Stable per-entry UUID, used to address an entry across peers (e.g. for
     /// [`crate::AppCommand::CopyEntry`]).
     pub id: String,
+    /// Creation time in unix milliseconds by the creating device's clock.
+    /// Only shown and used to judge freshness; [`ClipEntry::seq`] orders the history.
+    pub created_at_ms: u64,
     /// Id of the device that created the entry.
     pub device_id: String,
     /// Display name of the creating device at creation time (may go stale if
@@ -19,72 +33,47 @@ pub struct ClipEntry {
     pub device_name: String,
     /// The clipboard contents.
     pub text: String,
-    /// Creation time in unix milliseconds. A display-ordering hint only; CRDT
-    /// ordering is authoritative (see [`now_ms`]).
-    pub created_at_ms: u64,
 }
 
 impl ClipEntry {
-    /// Build an entry stamped with a fresh UUID, the device's identity, and
+    /// Builds an entry at place `seq`, stamped with a fresh UUID, the device's identity and
     /// the current wall-clock time.
-    #[must_use]
-    pub fn new(device: &DeviceInfo, text: String) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TooLarge`] when the entry would exceed [`MAX_ENTRY_BYTES`].
+    pub fn new(device: &DeviceInfo, text: String, seq: u64) -> Result<Self, TooLarge> {
+        let entry = Self {
+            seq,
             id: uuid::Uuid::new_v4().to_string(),
+            created_at_ms: now_ms(),
             device_id: device.id.clone(),
             device_name: device.name.clone(),
             text,
-            created_at_ms: now_ms(),
+        };
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(TooLarge);
         }
+        Ok(entry)
     }
 
-    pub(crate) fn to_any(&self) -> Any {
-        let mut map: HashMap<String, Any> = HashMap::new();
-        map.insert("id".into(), Any::String(self.id.as_str().into()));
-        map.insert(
-            "device_id".into(),
-            Any::String(self.device_id.as_str().into()),
-        );
-        map.insert(
-            "device_name".into(),
-            Any::String(self.device_name.as_str().into()),
-        );
-        map.insert("text".into(), Any::String(self.text.as_str().into()));
-        map.insert(
-            "created_at_ms".into(),
-            Any::Number(Number::Int(self.created_at_ms.cast_signed())),
-        );
-        Any::Map(Arc::new(map))
+    /// Bytes this entry counts for against [`MAX_ENTRY_BYTES`] and the history's budget: the
+    /// length of its strings.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.id.len() + self.device_id.len() + self.device_name.len() + self.text.len()
     }
 
-    pub(crate) fn from_any(any: &Any) -> Option<Self> {
-        let Any::Map(map) = any else { return None };
-        let get_str = |key: &str| match map.get(key) {
-            Some(Any::String(s)) => Some(s.to_string()),
-            _ => None,
-        };
-        let created_at_ms = match map.get("created_at_ms") {
-            Some(Any::Number(Number::Int(ms))) => ms.cast_unsigned(),
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "yrs encodes integers beyond 32 bits as floats, exact below 2^53 and so for every real millisecond timestamp; only a foreign fractional or out-of-range number truncates, which is acceptable since created_at_ms is only an ordering hint"
-            )]
-            Some(Any::Number(Number::Float(ms))) => *ms as u64,
-            _ => 0,
-        };
-        Some(Self {
-            id: get_str("id")?,
-            device_id: get_str("device_id")?,
-            device_name: get_str("device_name").unwrap_or_default(),
-            text: get_str("text")?,
-            created_at_ms,
-        })
+    /// The longest text `device` can share, which is what [`MAX_ENTRY_BYTES`] leaves after the
+    /// entry's id and the device's own id and name.
+    #[must_use]
+    pub fn max_text_bytes(device: &DeviceInfo) -> usize {
+        let id_bytes = uuid::fmt::Hyphenated::LENGTH;
+        MAX_ENTRY_BYTES.saturating_sub(id_bytes + device.id.len() + device.name.len())
     }
 }
 
-/// Milliseconds since the unix epoch. Used only for display ordering hints;
-/// CRDT ordering is what actually governs the history.
+/// Milliseconds since the unix epoch by this device's clock.
 #[must_use]
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -96,47 +85,34 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yrs::encoding::read::Cursor;
 
-    fn entry_at(created_at_ms: u64) -> ClipEntry {
-        let device = DeviceInfo {
+    fn device() -> DeviceInfo {
+        DeviceInfo {
             id: "dev-1".into(),
             name: "laptop".into(),
-        };
-        ClipEntry {
-            created_at_ms,
-            ..ClipEntry::new(&device, "hello".into())
         }
     }
 
-    fn with_timestamp(entry: &ClipEntry, created_at_ms: Any) -> Any {
-        let Any::Map(map) = entry.to_any() else {
-            panic!("entries encode as maps");
-        };
-        let mut map = (*map).clone();
-        map.insert("created_at_ms".into(), created_at_ms);
-        Any::Map(Arc::new(map))
+    /// The limit a device is told for its texts is exactly the one `new` enforces.
+    #[test]
+    fn longest_text_fits_and_one_more_byte_does_not() {
+        let device = device();
+        let max = ClipEntry::max_text_bytes(&device);
+
+        let entry = ClipEntry::new(&device, "x".repeat(max), 1).unwrap();
+        assert_eq!(entry.size(), MAX_ENTRY_BYTES);
+        assert_eq!(
+            ClipEntry::new(&device, "x".repeat(max + 1), 1),
+            Err(TooLarge)
+        );
     }
 
-    /// Entries reach peers as lib0-encoded `Any`, which writes a millisecond timestamp as a
-    /// float64; it must come back exact.
+    /// The order every device sorts a history by puts `seq` first.
     #[test]
-    fn timestamp_survives_the_wire_encoding() {
-        let entry = entry_at(1_762_839_000_123);
-        let mut bytes = Vec::new();
-        entry.to_any().encode(&mut bytes);
-        let decoded = Any::decode(&mut Cursor::new(&bytes)).unwrap();
-        assert_eq!(ClipEntry::from_any(&decoded), Some(entry));
-    }
-
-    /// Peers on an older yrs send the timestamp as a 64-bit bigint, which decodes as an
-    /// integer, while newer ones send a float; both mean the same instant.
-    #[test]
-    fn integer_and_float_timestamps_decode_alike() {
-        let entry = entry_at(1_762_839_000_123);
-        let as_int = with_timestamp(&entry, Any::Number(Number::Int(1_762_839_000_123)));
-        let as_float = with_timestamp(&entry, Any::Number(Number::Float(1_762_839_000_123.0)));
-        assert_eq!(ClipEntry::from_any(&as_int), Some(entry.clone()));
-        assert_eq!(ClipEntry::from_any(&as_float), Some(entry));
+    fn entries_order_by_seq_before_anything_else() {
+        let device = device();
+        let earlier = ClipEntry::new(&device, "zzz".into(), 1).unwrap();
+        let later = ClipEntry::new(&device, "aaa".into(), 2).unwrap();
+        assert!(earlier < later);
     }
 }

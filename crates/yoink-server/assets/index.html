@@ -313,6 +313,14 @@
     gap: 12px;
     padding: 10px 12px 10px 16px;
   }
+  .share-refused {
+    margin: 0;
+    padding: 9px 16px;
+    font-size: 13px;
+    color: var(--warn);
+    background: rgba(251, 191, 36, 0.08);
+    border-bottom: 1px solid var(--border-soft);
+  }
   .hint { font-size: 12px; color: var(--faint); }
   .hint kbd {
     font-family: inherit;
@@ -444,6 +452,7 @@
     <h2 id="share-heading">Share</h2>
     <div class="card share-card">
       <textarea id="share-text" rows="3"></textarea>
+      <p class="share-refused" id="share-refused" role="alert" hidden></p>
       <div class="share-actions">
         <span class="hint"><kbd>Ctrl/⌘ Enter</kbd> to send &middot; <kbd>/</kbd> to focus</span>
         <button class="btn primary" id="share-btn">Share</button>
@@ -479,6 +488,9 @@ let firstRender = true;
 let backoff = 1000;
 let newRoomOpen = false;
 let newRoomDraft = "";
+/* Size in bytes of the text in the share box when Share found it too large;
+   null again once the box is edited. */
+let boxTooLarge = null;
 /* Transient UI state survives pushes because rendering is a pure function of
    `state` + these maps; idiomorph then morphs the DOM in place. */
 const expanded = new Set();        // entry ids shown un-clamped
@@ -521,6 +533,25 @@ function relTime(ms) {
   const hours = Math.floor(mins / 60);
   if (hours < 24) return hours + "h ago";
   return Math.floor(hours / 24) + "d ago";
+}
+
+function megabytes(bytes) {
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+/* What to say about a text that was too large to share, or null: the one in
+   the share box, else the last one this device copied or shared to its
+   devices, which the server reports until a later one went through. */
+function refusedNotice() {
+  const limit = megabytes(state.settings.max_text_bytes);
+  if (boxTooLarge !== null) {
+    return `Not shared: this text is ${megabytes(boxTooLarge)}, and the limit is ${limit}.`;
+  }
+  const last = state.settings.refused_clip_bytes;
+  if (SCOPE.kind === "devices" && last !== null) {
+    return `The last text was not shared: it is ${megabytes(last)}, and the limit is ${limit}.`;
+  }
+  return null;
 }
 
 function post(cmd) {
@@ -681,6 +712,10 @@ function render() {
   if (!state) return;
   document.getElementById("device-name").textContent = state.device.name;
   document.getElementById("clip-warn").hidden = state.settings.clipboard_available;
+  const refused = refusedNotice();
+  const refusedEl = document.getElementById("share-refused");
+  refusedEl.hidden = refused === null;
+  refusedEl.textContent = refused || "";
   const modeChip = document.getElementById("mode-chip");
   const mode = state.settings.mode;
   modeChip.hidden = false;
@@ -749,7 +784,15 @@ function flash(key, label) {
 
 function share() {
   const text = shareText.value;
-  if (text.trim() === "") return;
+  if (text.trim() === "" || !state) return;
+  /* The server refuses the same texts; checking here keeps the text in the
+     box and saves sending it. */
+  const bytes = new Blob([text]).size;
+  if (bytes > state.settings.max_text_bytes) {
+    boxTooLarge = bytes;
+    render();
+    return;
+  }
   post({ cmd: "add_entry", text, scope: SCOPE_STR }).then((res) => {
     if (res.ok) {
       shareText.value = "";
@@ -840,6 +883,10 @@ document.addEventListener("input", (ev) => {
     if (preview) preview.textContent = newRoomPreview();
   } else if (ev.target === shareText) {
     autoGrow();
+    if (boxTooLarge !== null) {
+      boxTooLarge = null;
+      render();
+    }
   }
 });
 

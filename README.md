@@ -21,7 +21,7 @@
 Run `yoink` on two machines in the same WLAN/LAN (say, a MacBook and a Linux
 box), open the local web UI on each, and share text between them. No server,
 no account, no pairing dance by default: devices find each other via mDNS,
-trust the LAN, and the in-memory shared history converges through a CRDT.
+trust the LAN, and every device ends up with the same in-memory shared history.
 
 ## Install
 
@@ -110,10 +110,12 @@ flow locally.
   `--untrusted` is a conservative preset for networks you do not control:
   strict pairing, manual share mode, and no mDNS advertisement of your joined
   room names.
-- **Sync** — the clipboard history lives in a [yrs](https://docs.rs/yrs)
-  (Y-CRDT) document. Peers exchange state vectors and diffs over a WebSocket
-  and stream incremental updates afterwards, so concurrent copies on several
-  machines converge without conflicts — even across temporary disconnects.
+- **Sync** — a history is a set of entries, and every device keeps the newest
+  200 of them, or fewer when they add up to more than 4 MiB. Peers hand each
+  other single entries over a WebSocket, first the ones they hold and then
+  each new one, so copies made on several machines at once end up in the same
+  history everywhere — even across temporary disconnects and through a device
+  in between.
 - **Local UI & API** — each instance serves a small web UI from its own port.
   Everything except the peer sync endpoint is restricted to loopback, so
   other machines on the LAN can sync with you but cannot read your history or
@@ -123,7 +125,7 @@ flow locally.
 
 | crate                    | what it does                                        |
 |--------------------------|-----------------------------------------------------|
-| `crates/yoink-core`      | CRDT clipboard document, entries, shared types      |
+| `crates/yoink-core`      | bounded clipboard history, entries, shared types    |
 | `crates/yoink-discovery` | mDNS register + browse (`mdns-sd`)                  |
 | `crates/yoink-clipboard` | OS clipboard watch/write (`arboard`)                |
 | `crates/yoink-sync`      | peer WebSocket sync protocol, trust model, dialing  |
@@ -132,8 +134,8 @@ flow locally.
 
 ## Notes & limitations
 
-- Text only for now (images are a natural next step — the CRDT layer doesn't
-  care).
+- Text only for now, and at most 1 MiB per text: a longer one is not shared,
+  and the web UI says so.
 - Peers trust the LAN by default: device identity is self-asserted over mDNS,
   so only use the default mode on networks you trust. Authenticated device
   identities (TOFU keys) are on the roadmap.

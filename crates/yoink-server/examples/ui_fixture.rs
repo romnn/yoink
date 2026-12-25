@@ -40,11 +40,11 @@ async fn main() -> anyhow::Result<()> {
         name: "mac-studio".into(),
     };
     let devices_doc = docs.devices();
-    devices_doc.add_entry(&other, "https://crates.io/crates/yrs".into());
+    devices_doc.add_entry(&other, "https://crates.io/crates/axum".into())?;
     devices_doc.add_entry(
         &device,
         "ssh -L 5432:localhost:5432 roman@10.0.0.17  # tunnel for the staging db".into(),
-    );
+    )?;
     devices_doc.add_entry(
         &other,
         "The five boxing wizards jump quickly, then paste a rather long paragraph to see how \
@@ -53,15 +53,15 @@ async fn main() -> anyhow::Result<()> {
          veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo \
          consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum."
             .into(),
-    );
-    devices_doc.add_entry(&device, "8f4c-2210-aa91".into());
+    )?;
+    devices_doc.add_entry(&device, "8f4c-2210-aa91".into())?;
 
     let attic = docs.get_or_create(&Scope::room("attic"));
-    attic.add_entry(&other, "standup notes -> https://pad.local/standup".into());
+    attic.add_entry(&other, "standup notes -> https://pad.local/standup".into())?;
     attic.add_entry(
         &device,
         "docker compose -f deploy/compose.yaml up -d".into(),
-    );
+    )?;
 
     // Default trust model: block a couple of devices to exercise the blocked
     // (and blocked-but-offline "dev-ghost") row states in the UI.
@@ -94,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
         settings: Arc::new(parking_lot::RwLock::new(Settings {
             mode: ShareMode::AutoShare,
             clipboard_available: true,
+            refused_clip_bytes: None,
         })),
         joined_rooms: Arc::new(parking_lot::RwLock::new(joined)),
         commands,

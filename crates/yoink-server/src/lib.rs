@@ -13,7 +13,7 @@
 //! | `GET /api/remote` | links and QR codes (SVG) for opening the UI on another device; loopback only in every [`UiAccess`] mode |
 //! | `POST /api/command` | body = [`AppCommand`] JSON; enqueues, replies 202 |
 //! | `GET /ws/ui?scope=` | WebSocket; pushes the scoped state JSON on connect and on every app-loop notify |
-//! | `GET /sync`    | WebSocket; peer sync, handed to [`SyncManager::handle_inbound`] |
+//! | `GET /sync`    | WebSocket; peer sync, handed to [`SyncManager::accept`] |
 //!
 //! `scope` is the string form of [`Scope`](yoink_core::Scope) — `"devices"`
 //! or `"room:{name}"` — defaulting to `devices` when absent; an unparsable
@@ -40,9 +40,10 @@
 //! [`UiAccess::Remote`] admits other devices too, with the secret token
 //! ([`RemoteAuth::Token`]) or without any check ([`RemoteAuth::Open`]); the
 //! `access` module documents the token flow. `/api/remote` hands out the
-//! token, so it stays loopback-only in every mode. Both WebSocket routes cap
-//! message and frame size at 8 MiB so a stranger cannot make us buffer
-//! unbounded frames before that validation.
+//! token, so it stays loopback-only in every mode. Both WebSocket routes and
+//! the command body are capped at [`MAX_FRAME_BYTES`](yoink_sync::MAX_FRAME_BYTES),
+//! so a stranger cannot make us buffer unbounded frames before that
+//! validation, while the largest text that can be shared still fits.
 //!
 //! # State JSON shape
 //!
@@ -51,14 +52,15 @@
 //!   "device": {"id": "...", "name": "..."},
 //!   "scope": "devices",
 //!   "settings": {"clipboard_available": true, "mode": "manual",
-//!                "require_pairing": false},
+//!                "require_pairing": false, "max_text_bytes": 1048500,
+//!                "refused_clip_bytes": null},
 //!   "peers": [{"id": "...", "name": "...", "online": true,
 //!              "connected": false, "trusted": true}],
 //!   "rooms": {"joined": ["attic"],
 //!             "network": [{"name": "attic", "devices": 2}]},
 //!   "members": [{"id": "...", "name": "...", "connected": true}],
-//!   "entries": [{"id": "...", "device_id": "...", "device_name": "...",
-//!                "text": "...", "created_at_ms": 0}]
+//!   "entries": [{"seq": 1, "id": "...", "created_at_ms": 0,
+//!                "device_id": "...", "device_name": "...", "text": "..."}]
 //! }
 //! ```
 //!
@@ -73,6 +75,9 @@
 //! online peers advertising the room, `connected` meaning a live sync
 //! connection in that room. `entries` is newest-first, capped at 100 for
 //! the UI, and empty when the scope has no document (room not joined).
+//! `settings.max_text_bytes` is the longest text this device can share, and
+//! `settings.refused_clip_bytes` the size of the last text offered to the
+//! personal clipboard if it was longer than that.
 
 mod access;
 mod remote;
@@ -101,6 +106,10 @@ pub struct Settings {
     /// Whether an OS clipboard backend was found at startup; when `false` the
     /// UI hides clipboard-dependent affordances rather than failing silently.
     pub clipboard_available: bool,
+    /// Size in bytes of the last text offered to the personal clipboard, by
+    /// a copy or a Share, when it was too large to share.
+    /// `None` once a later text was not refused.
+    pub refused_clip_bytes: Option<usize>,
 }
 
 /// A peer as the UI should see it (registry maintained by the app loop).

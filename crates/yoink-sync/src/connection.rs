@@ -1,27 +1,21 @@
 //! Per-connection protocol driver shared by inbound and dialed sockets:
-//! handshake, registration, then frame pumping until the socket closes, goes
+//! handshake, registration, then handing entries back and forth until the socket closes, goes
 //! silent past the keepalive deadline, or the manager hangs up.
 
-use crate::frames::{Frame, Hello};
-use crate::socket::{Incoming, PeerSocket};
+use crate::frames::{self, Frame, Hello};
+use crate::socket::{Incoming, PeerSink, PeerSocket, PeerStream};
 use crate::{ConnKey, ConnectionHandle, Keepalive, SyncEvent, SyncManager};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use yoink_core::{ClipDoc, PROTOCOL_VERSION, Scope};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-const OUTBOUND_QUEUE: usize = 256;
 /// Closing a wedged TCP connection can itself block (the close frame is just
 /// another write), so teardown gives up on politeness after this long and
 /// lets the socket drop.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Signals that the connection must be torn down (socket failure, protocol
-/// violation, or a manager hangup); details are logged where the failure is
-/// detected.
-struct Hangup;
 
 /// The HELLO exchange did not complete. `close` is false only when our own
 /// send already failed (the socket is dead), so attempting a polite close
@@ -33,10 +27,10 @@ struct HandshakeFailed {
 /// How a connection ended, from the dialer's perspective.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionOutcome {
-    /// The peer proved it accepted us (sent a post-HELLO frame) and
+    /// The peer proved it accepted us (sent ACCEPT) and
     /// `PeerConnected` was emitted; redialing may start fresh.
     Established,
-    /// Ended before the peer sent any post-HELLO frame: connect/handshake
+    /// Ended before the peer sent ACCEPT: connect/handshake
     /// failure, local rejection, or the peer refusing us and closing. The
     /// dialer must treat this as a failed attempt and keep backing off.
     Failed,
@@ -69,18 +63,18 @@ impl SyncManager {
     ) -> Result<Hello, HandshakeFailed> {
         if let Some(scope) = dialed_scope {
             let hello = self.hello_frame(scope.clone());
-            if socket.send(hello).await.is_err() {
+            if socket.sink.send(hello).await.is_err() {
                 return Err(HandshakeFailed { close: false });
             }
-            await_hello(socket)
+            await_hello(&mut socket.stream)
                 .await
                 .ok_or(HandshakeFailed { close: true })
         } else {
-            let peer = await_hello(socket)
+            let peer = await_hello(&mut socket.stream)
                 .await
                 .ok_or(HandshakeFailed { close: true })?;
             let hello = self.hello_frame(peer.scope.clone());
-            if socket.send(hello).await.is_err() {
+            if socket.sink.send(hello).await.is_err() {
                 return Err(HandshakeFailed { close: true });
             }
             Ok(peer)
@@ -154,7 +148,6 @@ impl SyncManager {
         // leave_room" — never a live connection for an unjoined room.
         let doc = self.docs.get(&peer.scope);
         let key: ConnKey = (peer.device_id.clone(), peer.scope.clone());
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE);
         let (hangup_tx, hangup_rx) = watch::channel(false);
         let generation = self.next_generation();
         // Validation + registration must be atomic, and the guard must be
@@ -190,7 +183,6 @@ impl SyncManager {
                     key.clone(),
                     ConnectionHandle {
                         generation,
-                        outbound: outbound_tx,
                         hangup: hangup_tx,
                         announced,
                     },
@@ -232,23 +224,17 @@ impl SyncManager {
         };
 
         // PeerConnected is deliberately NOT emitted yet: a peer that refuses
-        // us sends its HELLO before validating ours, so only its first
-        // post-HELLO frame proves it accepted us (see `pump`). Registration
-        // still happens first because the register-then-SYNC_STEP_1 ordering
-        // is what guarantees no update committed after our state vector
-        // snapshot can be missed (it lands in the outbound queue instead).
+        // us sends its HELLO before validating ours, so only its ACCEPT
+        // proves it accepted us (see `pump`).
         let mut announced = false;
-        let step1 = Frame::SyncStep1(doc.state_vector()).encode();
-        if socket.send(step1).await.is_ok() {
+        if socket.sink.send(frames::accept()).await.is_ok() {
             let registered = Registered {
                 peer: &peer,
                 doc: &doc,
                 generation,
                 keepalive,
             };
-            announced = self
-                .pump(&registered, &mut socket, outbound_rx, hangup_rx)
-                .await;
+            announced = self.pump(&registered, &mut socket, hangup_rx).await;
         }
 
         close_socket(socket).await;
@@ -261,81 +247,45 @@ impl SyncManager {
     }
 
     fn hello_frame(&self, scope: Scope) -> Vec<u8> {
-        Frame::Hello(Hello {
+        frames::hello(&Hello {
             device_id: self.device.id.clone(),
             device_name: self.device.name.clone(),
             proto: PROTOCOL_VERSION,
             scope,
         })
-        .encode()
     }
 
-    /// Frame loop. Returns whether the peer was announced (`PeerConnected`
-    /// emitted), which happens on its first valid post-HELLO frame.
+    /// Runs an accepted connection to its end.
+    /// Returns whether the peer was announced (`PeerConnected` emitted), which happens once
+    /// its ACCEPT arrives.
+    ///
+    /// Entries then flow in both directions at once.
+    /// Neither direction waits for the other, so two devices that each have a full history
+    /// for the other cannot block one another with unread data.
     async fn pump(
         &self,
         conn: &Registered<'_>,
         socket: &mut PeerSocket,
-        mut outbound_rx: mpsc::Receiver<Vec<u8>>,
         mut hangup: watch::Receiver<bool>,
     ) -> bool {
-        let mut announced = false;
-        let mut last_inbound = Instant::now();
-        let mut ping_timer = tokio::time::interval_at(
-            Instant::now() + conn.keepalive.ping_interval,
-            conn.keepalive.ping_interval,
-        );
-        ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                () = hangup_signalled(&mut hangup) => break,
-                () = tokio::time::sleep_until(last_inbound + conn.keepalive.idle_timeout) => {
-                    tracing::info!(peer = %conn.peer.device_id, scope = %conn.peer.scope, "connection silent past keepalive deadline; hanging up");
-                    break;
-                }
-                _ = ping_timer.tick() => {
-                    if send_or_hangup(socket, &hangup, None).await.is_err() {
-                        break;
-                    }
-                }
-                queued = outbound_rx.recv() => match queued {
-                    Some(frame) => {
-                        if send_or_hangup(socket, &hangup, Some(frame)).await.is_err() {
-                            break;
-                        }
-                    }
-                    // The manager dropped our handle: hang up requested.
-                    None => break,
-                },
-                incoming = socket.recv() => match incoming {
-                    Some(Incoming::Frame(payload)) => {
-                        last_inbound = Instant::now();
-                        match handle_frame(conn.doc, &conn.peer.device_id, &payload) {
-                            Ok(reply) => {
-                                if !announced {
-                                    if !self.try_announce(conn.peer, conn.generation) {
-                                        // Someone removed our registry entry
-                                        // between registration and now.
-                                        break;
-                                    }
-                                    announced = true;
-                                }
-                                if let Some(reply) = reply
-                                    && send_or_hangup(socket, &hangup, Some(reply)).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(Hangup) => break,
-                        }
-                    }
-                    // Pings/pongs prove liveness but carry no protocol data.
-                    Some(Incoming::Activity) => last_inbound = Instant::now(),
-                    None => break,
-                },
+        // The peer sends ACCEPT as soon as it has validated our HELLO, so it is due as
+        // promptly as a HELLO.
+        let accepted = tokio::select! {
+            () = hangup_signalled(&mut hangup) => false,
+            accepted = tokio::time::timeout(HELLO_TIMEOUT, await_accept(conn, &mut socket.stream)) => {
+                accepted.unwrap_or(false)
             }
+        };
+        // A missing registry entry means someone removed it between registration and now.
+        if !accepted || !self.try_announce(conn.peer, conn.generation) {
+            return false;
         }
-        announced
+        tokio::select! {
+            () = hangup_signalled(&mut hangup) => {}
+            () = receive_entries(conn, &mut socket.stream) => {}
+            () = send_entries(conn, &mut socket.sink) => {}
+        }
+        true
     }
 
     /// Emit `PeerConnected` for this connection iff it is still the registered
@@ -368,9 +318,9 @@ impl SyncManager {
             let mut state = self.state.lock();
             match state.connections.get(key) {
                 Some(handle) if handle.generation == generation => state.connections.remove(key),
-                // Someone else (set_trusted, leave_room, a wedged-peer
-                // force-close, or a takeover) already removed this connection
-                // and dealt with the disconnect event.
+                // Someone else (set_trusted, leave_room or a takeover)
+                // already removed this connection and dealt with the
+                // disconnect event.
                 _ => None,
             }
         };
@@ -394,54 +344,90 @@ impl SyncManager {
     }
 }
 
-/// Returns the frame to send back, if the incoming frame demands a reply.
-/// `doc` is the document of the connection's scope.
-fn handle_frame(doc: &ClipDoc, peer_id: &str, payload: &[u8]) -> Result<Option<Vec<u8>>, Hangup> {
-    match Frame::decode(payload) {
-        Ok(Frame::Hello(_)) => {
-            tracing::debug!(peer = %peer_id, "ignoring repeated HELLO");
-            Ok(None)
-        }
-        Ok(Frame::SyncStep1(state_vector)) => match doc.diff(&state_vector) {
-            Ok(diff) => Ok(Some(Frame::SyncStep2(diff).encode())),
-            Err(err) => {
-                tracing::warn!(peer = %peer_id, %err, "bad state vector; dropping connection");
-                Err(Hangup)
+/// Next frame from the peer, or `None` when the connection ended, sent something
+/// undecodable, or stayed silent past the keepalive deadline.
+/// Pings and pongs carry no frame but restart that deadline.
+async fn next_frame(conn: &Registered<'_>, stream: &mut PeerStream) -> Option<Frame> {
+    loop {
+        let deadline = Instant::now() + conn.keepalive.idle_timeout;
+        let Ok(incoming) = tokio::time::timeout_at(deadline, stream.recv()).await else {
+            tracing::info!(peer = %conn.peer.device_id, scope = %conn.peer.scope, "connection silent past keepalive deadline; hanging up");
+            return None;
+        };
+        match incoming? {
+            Incoming::Activity => {}
+            Incoming::Frame(payload) => {
+                return Frame::decode(&payload)
+                    .inspect_err(|err| {
+                        tracing::warn!(peer = %conn.peer.device_id, %err, "undecodable frame; dropping connection");
+                    })
+                    .ok();
             }
-        },
-        Ok(Frame::SyncStep2(update) | Frame::Update(update)) => doc
-            .apply_update(&update, Some(peer_id))
-            .map(|()| None)
-            .inspect_err(|err| {
-                tracing::warn!(peer = %peer_id, %err, "bad update; dropping connection");
-            })
-            .map_err(|_| Hangup),
-        Err(err) => {
-            tracing::warn!(peer = %peer_id, %err, "undecodable frame; dropping connection");
-            Err(Hangup)
         }
     }
 }
 
-/// Send `frame` (or a keepalive ping when `None`), but give up as soon as the
-/// manager signals hangup: a send into a dead-but-open TCP connection can
-/// block indefinitely once the kernel buffers fill, and the whole point of
-/// the hangup signal is to escape exactly that.
-async fn send_or_hangup(
-    socket: &mut PeerSocket,
-    hangup: &watch::Receiver<bool>,
-    frame: Option<Vec<u8>>,
-) -> Result<(), Hangup> {
-    let mut hangup = hangup.clone();
-    tokio::select! {
-        biased;
-        () = hangup_signalled(&mut hangup) => Err(Hangup),
-        result = async {
-            match frame {
-                Some(frame) => socket.send(frame).await,
-                None => socket.send_ping().await,
+/// Whether the peer's first frame after its HELLO is ACCEPT, which says it took our HELLO.
+async fn await_accept(conn: &Registered<'_>, stream: &mut PeerStream) -> bool {
+    match next_frame(conn, stream).await {
+        Some(Frame::Accept) => true,
+        Some(other) => {
+            tracing::warn!(peer = %conn.peer.device_id, frame = other.name(), "expected ACCEPT after HELLO; dropping connection");
+            false
+        }
+        None => false,
+    }
+}
+
+/// Takes the peer's entries into the history until the connection ends or the peer breaks
+/// the protocol.
+async fn receive_entries(conn: &Registered<'_>, stream: &mut PeerStream) {
+    while let Some(frame) = next_frame(conn, stream).await {
+        let Frame::Entry(entry) = frame else {
+            tracing::warn!(peer = %conn.peer.device_id, frame = frame.name(), "expected ENTRY; dropping connection");
+            return;
+        };
+        if let Err(err) = conn.doc.merge(entry, conn.generation) {
+            tracing::warn!(peer = %conn.peer.device_id, %err, "bad entry; dropping connection");
+            return;
+        }
+    }
+}
+
+/// Hands the peer every entry of the history it did not deliver itself, then each one that
+/// arrives later, and pings while there is nothing to send.
+///
+/// The history is read one entry at a time, as fast as the peer takes them.
+/// A slow peer therefore holds nothing back from the others and only ever gets entries the
+/// history still keeps.
+async fn send_entries(conn: &Registered<'_>, sink: &mut PeerSink) {
+    // Subscribed before the first read, so no entry can arrive unnoticed in between.
+    let mut arrivals = conn.doc.subscribe();
+    let mut ping_timer = tokio::time::interval_at(
+        Instant::now() + conn.keepalive.ping_interval,
+        conn.keepalive.ping_interval,
+    );
+    ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cursor = 0;
+    loop {
+        while let Some(entry) = conn.doc.next_for_peer(&mut cursor, conn.generation) {
+            if sink.send(frames::entry(&entry)).await.is_err() {
+                return;
             }
-        } => result.map_err(|_| Hangup),
+        }
+        tokio::select! {
+            notified = arrivals.changed() => {
+                // The history is gone: its room was left.
+                if notified.is_err() {
+                    return;
+                }
+            }
+            _ = ping_timer.tick() => {
+                if sink.send_ping().await.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -454,7 +440,7 @@ async fn hangup_signalled(hangup: &mut watch::Receiver<bool>) {
 }
 
 async fn close_socket(socket: PeerSocket) {
-    if tokio::time::timeout(CLOSE_TIMEOUT, socket.close())
+    if tokio::time::timeout(CLOSE_TIMEOUT, socket.sink.close())
         .await
         .is_err()
     {
@@ -464,17 +450,17 @@ async fn close_socket(socket: PeerSocket) {
 
 /// The peer's HELLO, or `None` when it sent something else, sent nothing
 /// usable, or ran out the handshake clock.
-async fn await_hello(socket: &mut PeerSocket) -> Option<Hello> {
-    let Ok(hello) = tokio::time::timeout(HELLO_TIMEOUT, recv_hello(socket)).await else {
+async fn await_hello(stream: &mut PeerStream) -> Option<Hello> {
+    let Ok(hello) = tokio::time::timeout(HELLO_TIMEOUT, recv_hello(stream)).await else {
         tracing::debug!("peer did not send HELLO in time");
         return None;
     };
     hello
 }
 
-async fn recv_hello(socket: &mut PeerSocket) -> Option<Hello> {
+async fn recv_hello(stream: &mut PeerStream) -> Option<Hello> {
     loop {
-        match socket.recv().await? {
+        match stream.recv().await? {
             Incoming::Frame(payload) => {
                 return match Frame::decode(&payload) {
                     Ok(Frame::Hello(hello)) => Some(hello),

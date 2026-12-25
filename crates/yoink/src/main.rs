@@ -8,13 +8,14 @@
 //!    matches one of the last few history entries (dedupe / echo guard; a
 //!    window of one is not enough when two instances share one OS clipboard)
 //!    → `add_entry` on the *devices* doc. The OS clipboard is hard-wired to
-//!    the devices scope; it never feeds a room.
-//! 2. Per-scope doc updates (one forwarder task per open scope feeds a
+//!    the devices scope; it never feeds a room. A text too large for an
+//!    entry is not shared, which the UI shows until a later text is.
+//! 2. Per-scope doc changes (one forwarder task per open scope feeds a
 //!    merged channel) → notify the UI; and in `mirror` mode, if the scope is
-//!    `devices`, `origin` is remote, the clipboard is reachable and the
+//!    `devices`, the clipboard is reachable and the
 //!    latest entry is from another device, wasn't applied before (track last
 //!    applied entry id) and is fresh (created within ~30s of local now, so a
-//!    `SYNC_STEP_2` backlog replay never clobbers the clipboard with stale
+//!    peer's backlog never clobbers the clipboard with stale
 //!    entries) → `clipboard.set_text`. Rooms never touch the OS clipboard.
 //! 3. Discovery events → update the peer registry (lost peers are kept
 //!    offline when still connected or explicitly listed, removed otherwise),
@@ -26,7 +27,8 @@
 //!      `--require-pairing`) via `sync.set_trusted` + persist config + notify
 //!    - `AddEntry` → dedupe against the scope's latest entry only, add to
 //!      that scope's doc; devices adds also set the local clipboard (even
-//!      when the entry was a duplicate) — room adds never do
+//!      when the entry was a duplicate) — room adds never do; a text too
+//!      large for an entry is refused like a copied one
 //!    - `CopyEntry` → look up entry by id in the scope's doc →
 //!      `clipboard.set_text` (deliberate, so allowed from rooms too)
 //!    - `JoinRoom` → create-or-find the room's doc, start syncing, advertise
@@ -295,6 +297,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let settings = Arc::new(parking_lot::RwLock::new(Settings {
         mode: effective.mode,
         clipboard_available: clipboard.available(),
+        refused_clip_bytes: None,
     }));
     let joined_rooms = Arc::new(parking_lot::RwLock::new(
         config.rooms.iter().cloned().collect::<BTreeSet<String>>(),

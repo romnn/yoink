@@ -3,6 +3,7 @@
 use crate::{PeerView, ServerCtx, Settings};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use yoink_core::{ClipEntry, DeviceInfo, Scope, ShareMode};
 
 /// UI cap; the document itself keeps up to `yoink_core::MAX_HISTORY` entries.
@@ -16,7 +17,7 @@ struct StateJson<'a> {
     peers: Vec<PeerJson>,
     rooms: RoomsJson,
     members: Vec<MemberJson>,
-    entries: Vec<ClipEntry>,
+    entries: Vec<&'a ClipEntry>,
 }
 
 /// Wire settings shape. Most fields come from [`Settings`], but
@@ -27,6 +28,8 @@ struct SettingsJson {
     clipboard_available: bool,
     mode: ShareMode,
     require_pairing: bool,
+    max_text_bytes: usize,
+    refused_clip_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -98,7 +101,7 @@ pub(crate) fn build_state(ctx: &ServerCtx, scope: &Scope) -> serde_json::Value {
         devices_connected: &devices_connected,
         scope_connected: &scope_connected,
         joined: &joined,
-        entries,
+        entries: &entries,
     }
     .build()
 }
@@ -124,7 +127,7 @@ struct StateSnapshot<'a> {
     joined: &'a BTreeSet<String>,
     /// Oldest-first as produced by `ClipDoc::entries`; the UI gets it
     /// newest-first and capped.
-    entries: Vec<ClipEntry>,
+    entries: &'a [Arc<ClipEntry>],
 }
 
 impl StateSnapshot<'_> {
@@ -192,11 +195,12 @@ impl StateSnapshot<'_> {
         };
         members.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
 
-        let entries: Vec<ClipEntry> = self
+        let entries: Vec<&ClipEntry> = self
             .entries
-            .into_iter()
+            .iter()
             .rev()
             .take(MAX_UI_ENTRIES)
+            .map(Arc::as_ref)
             .collect();
 
         let state = StateJson {
@@ -206,6 +210,8 @@ impl StateSnapshot<'_> {
                 clipboard_available: self.settings.clipboard_available,
                 mode: self.settings.mode,
                 require_pairing: self.require_pairing,
+                max_text_bytes: ClipEntry::max_text_bytes(self.device),
+                refused_clip_bytes: self.settings.refused_clip_bytes,
             },
             peers,
             rooms: RoomsJson {
@@ -250,14 +256,15 @@ mod tests {
         }
     }
 
-    fn entry(id: &str, text: &str, created_at_ms: u64) -> ClipEntry {
-        ClipEntry {
+    fn entry(id: &str, text: &str, created_at_ms: u64) -> Arc<ClipEntry> {
+        Arc::new(ClipEntry {
+            seq: created_at_ms,
             id: id.into(),
+            created_at_ms,
             device_id: "dev-self".into(),
             device_name: "my-laptop".into(),
             text: text.into(),
-            created_at_ms,
-        }
+        })
     }
 
     /// Builds with empty defaults except for what the test overrides.
@@ -270,7 +277,8 @@ mod tests {
         devices_connected: HashSet<String>,
         scope_connected: HashSet<String>,
         joined: BTreeSet<String>,
-        entries: Vec<ClipEntry>,
+        entries: Vec<Arc<ClipEntry>>,
+        refused_clip_bytes: Option<usize>,
     }
 
     impl Default for Fixture {
@@ -284,6 +292,7 @@ mod tests {
                 scope_connected: HashSet::new(),
                 joined: BTreeSet::new(),
                 entries: Vec::new(),
+                refused_clip_bytes: None,
             }
         }
     }
@@ -294,6 +303,7 @@ mod tests {
             let settings = Settings {
                 mode: ShareMode::Manual,
                 clipboard_available: false,
+                refused_clip_bytes: self.refused_clip_bytes,
             };
             StateSnapshot {
                 device: &dev,
@@ -305,7 +315,7 @@ mod tests {
                 devices_connected: &self.devices_connected,
                 scope_connected: &self.scope_connected,
                 joined: &self.joined,
-                entries: self.entries,
+                entries: &self.entries,
             }
             .build()
         }
@@ -407,7 +417,7 @@ mod tests {
 
     #[test]
     fn entries_are_newest_first_and_capped_at_100() {
-        let entries: Vec<ClipEntry> = (0..150)
+        let entries: Vec<Arc<ClipEntry>> = (0..150)
             .map(|i| entry(&format!("e{i}"), &format!("text {i}"), i))
             .collect();
         let state = Fixture {
@@ -420,6 +430,28 @@ mod tests {
         assert_eq!(out[0]["id"], "e149");
         assert_eq!(out[99]["id"], "e50");
         assert_eq!(state["peers"].as_array().unwrap().len(), 0);
+    }
+
+    /// The UI learns the longest text this device can share, and whether the last one
+    /// offered was longer.
+    #[test]
+    fn settings_carry_the_text_limit_and_the_last_refusal() {
+        let state = Fixture::default().build();
+        assert_eq!(
+            state["settings"]["max_text_bytes"],
+            ClipEntry::max_text_bytes(&device())
+        );
+        assert_eq!(
+            state["settings"]["refused_clip_bytes"],
+            serde_json::Value::Null
+        );
+
+        let state = Fixture {
+            refused_clip_bytes: Some(3_000_000),
+            ..Fixture::default()
+        }
+        .build();
+        assert_eq!(state["settings"]["refused_clip_bytes"], 3_000_000);
     }
 
     #[test]

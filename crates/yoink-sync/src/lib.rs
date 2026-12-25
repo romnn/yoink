@@ -1,31 +1,29 @@
 //! Peer-to-peer document sync over `WebSockets`.
 //!
-//! # Wire protocol (version 2)
+//! # Wire protocol (version 3)
 //!
 //! Every frame is a binary WebSocket message whose first byte is a tag:
 //!
-//! | tag    | name        | payload                                            |
-//! |--------|-------------|----------------------------------------------------|
-//! | `0x01` | HELLO       | JSON `{"device_id","device_name","proto","scope"}` |
-//! | `0x02` | `SYNC_STEP_1` | yrs state vector (lib0 v1)                       |
-//! | `0x03` | `SYNC_STEP_2` | yrs update (lib0 v1), reply to `SYNC_STEP_1`     |
-//! | `0x04` | `UPDATE`      | yrs incremental update (lib0 v1)                 |
+//! | tag    | name   | payload                                            |
+//! |--------|--------|----------------------------------------------------|
+//! | `0x01` | HELLO  | JSON `{"device_id","device_name","proto","scope"}` |
+//! | `0x02` | ACCEPT | none; the sender took the peer's HELLO             |
+//! | `0x03` | ENTRY  | one [`ClipEntry`](yoink_core::ClipEntry) as JSON   |
 //!
 //! `scope` is the string form of [`Scope`] (`"devices"` or `"room:{name}"`)
-//! and selects the document the connection syncs. Each connection carries
+//! and selects the history the connection syncs. Each connection carries
 //! exactly one scope, so a peer pair sharing the personal clipboard and two
 //! rooms holds three independent connections. A HELLO whose scope fails to
-//! parse is rejected. The scope field is what bumped the protocol to
-//! version 2: v1 peers, which do not send it, are refused by the version
-//! check — intentionally, because a v1 peer would treat any connection as
-//! the personal clipboard.
+//! parse is rejected. A peer that speaks another protocol version is refused
+//! by the version check on its HELLO, before anything else is exchanged.
 //!
-//! `SYNC_STEP_2` is normally the reply to `SYNC_STEP_1`, but may also arrive
-//! unsolicited carrying the sender's full state: a side that lost outbound
-//! updates (its internal relay queue lagged) pushes a full-state `SYNC_STEP_2`
-//! plus a fresh `SYNC_STEP_1` to every peer connected in the lagged scope to
-//! repair the divergence. Applying yrs updates is idempotent, so receivers
-//! need no special handling.
+//! Devices hand each other single entries and nothing else. No frame removes
+//! an entry or carries more than one, and no frame is larger than
+//! [`MAX_FRAME_BYTES`], which the largest entry a device can create fits. What
+//! a device keeps of the entries it is handed is decided by its
+//! [`ClipDoc`] alone, the same way on every device, so the
+//! order and the route entries arrive by do not matter and sending one twice
+//! changes nothing.
 //!
 //! Handshake: the dialing side sends HELLO immediately after connecting,
 //! carrying the scope it wants to sync; the accepting side answers with its
@@ -44,28 +42,31 @@
 //! *takes over*: the existing connection is assumed to be a zombie (the
 //! peer restarted or gave up on it) and is torn down in favor of the new
 //! socket; connections to the same device in other scopes are untouched.
-//! After validation both sides send `SYNC_STEP_1` and answer incoming
-//! `SYNC_STEP_1` with `SYNC_STEP_2` (the diff against the received state
-//! vector). `SYNC_STEP_2` and `UPDATE` payloads are applied to the scope's
-//! document with `origin = peer device id`.
+//! After validation each side sends ACCEPT, which the peer expects as
+//! promptly as the HELLO. Once a side has the peer's
+//! ACCEPT it sends every entry of its history as an ENTRY frame, and from then
+//! on each entry that enters its history, except those this peer delivered. A
+//! device therefore relays what it receives to its other peers, and an entry
+//! that changes nothing on arrival, because the receiver has it or keeps only
+//! newer ones, is not passed on, so a mesh settles. Both directions run at
+//! once and neither waits for the other. Entries only ever follow an ACCEPT:
+//! any other frame, an undecodable one or an entry over the size limit ends
+//! the connection.
 //!
 //! A peer is reported as connected ([`SyncEvent::PeerConnected`], carrying
-//! the connection's scope) only once its first post-HELLO frame arrives: a
+//! the connection's scope) only once its ACCEPT arrives: a
 //! side that refuses us sends its HELLO *before* validating ours and then
-//! closes without ever sending document frames, so its HELLO alone proves
+//! closes without ever sending ACCEPT, so its HELLO alone proves
 //! nothing.
-//!
-//! Live propagation: the manager subscribes to each synced scope's
-//! [`ClipDoc`] updates and forwards each one to every peer connected in that
-//! scope except `update.origin`. yrs suppresses events for no-op
-//! transactions, so this cannot echo-storm in a mesh.
 //!
 //! # Liveness
 //!
 //! Each side sends a WebSocket ping every [`KEEPALIVE_PING_INTERVAL`] and
 //! hangs up after [`KEEPALIVE_IDLE_TIMEOUT`] without *any* inbound traffic
 //! (data, ping or pong all count). This bounds how long a silently dead TCP
-//! connection can shadow a peer and block its reconnect.
+//! connection can shadow a peer and block its reconnect. A peer that is slow
+//! to read only delays its own entries: each connection reads the history at
+//! the pace its peer takes them.
 //!
 //! # Dial rule
 //!
@@ -77,7 +78,7 @@
 //! in a room scope when the room is in our joined
 //! set *and* the peer advertises that room over mDNS. Failed attempts —
 //! TCP/WebSocket errors, handshake failures, and connections closed before
-//! the peer's first post-HELLO frame (i.e. the peer refused us) — retry with
+//! the peer's ACCEPT (i.e. the peer refused us) — retry with
 //! exponential backoff (1s doubling to 30s) while the peer remains
 //! discovered, eligible in that scope and disconnected; after an established
 //! connection ends the dialer retries after 1s with the backoff reset.
@@ -93,17 +94,25 @@ mod dialer;
 mod frames;
 mod socket;
 
+use axum::response::Response;
 use parking_lot::Mutex;
 use socket::PeerSocket;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, watch};
-use yoink_core::{ClipDoc, DeviceInfo, DocSet, DocUpdate, Scope, sanitize_room_name};
+use tokio::sync::{mpsc, watch};
+use yoink_core::{DeviceInfo, DocSet, MAX_ENTRY_BYTES, Scope, sanitize_room_name};
 use yoink_discovery::PeerInfo;
 
 const EVENT_QUEUE: usize = 64;
+
+/// Largest frame a peer may send, and the cap both ends put on a WebSocket message.
+///
+/// It fits the JSON of the largest entry a device can create: JSON spends at most six bytes
+/// on one byte of a string (`\u0000`), and the rest covers the tag, the field names and the
+/// two numbers.
+pub const MAX_FRAME_BYTES: usize = 6 * MAX_ENTRY_BYTES + 256;
 
 /// How often a connection sends a WebSocket ping when otherwise idle.
 pub const KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -122,7 +131,7 @@ pub const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 pub enum SyncEvent {
     /// A peer's connection in `scope` became live and proved it accepted us.
     ///
-    /// Emitted once the peer's first post-HELLO frame proves it accepted us.
+    /// Emitted once the peer's ACCEPT proves it accepted us.
     /// May be emitted for an already-connected peer without an intervening
     /// [`SyncEvent::PeerDisconnected`]: a new connection for the same
     /// `(device id, scope)` takes over the old one (see the crate docs on
@@ -138,7 +147,7 @@ pub enum SyncEvent {
         scope: Scope,
     },
     /// A previously-announced connection in `scope` ended (peer hung up, was
-    /// distrusted, the room was left, or it was force-closed as wedged).
+    /// distrusted, or the room was left).
     PeerDisconnected {
         /// Stable id of the peer device whose connection ended.
         device_id: String,
@@ -203,10 +212,6 @@ struct State {
     peers: HashMap<String, PeerInfo>,
     connections: HashMap<ConnKey, ConnectionHandle>,
     dialers: HashMap<ConnKey, DialerHandle>,
-    /// One fan-out task per scope being synced; dropping a sender (or
-    /// sending on it) stops the task. The `Devices` entry lives as long as
-    /// the manager, room entries come and go with join/leave.
-    fan_outs: HashMap<Scope, watch::Sender<()>>,
     keepalive: Keepalive,
 }
 
@@ -243,7 +248,6 @@ impl Default for Keepalive {
 /// A live, handshake-complete connection.
 struct ConnectionHandle {
     generation: u64,
-    outbound: mpsc::Sender<Vec<u8>>,
     /// Sending `true` (or dropping the handle, which closes the channel)
     /// makes the connection task tear the socket down immediately — even
     /// mid-send, so a peer wedged in TCP backpressure cannot keep the socket
@@ -268,10 +272,7 @@ impl SyncManager {
     /// LAN, plus the persisted paired/blocked sets) and `joined_rooms` the
     /// room membership; every seeded room is joined exactly as if
     /// [`SyncManager::join_room`] had been called (its doc is created in
-    /// `docs` when missing and its fan-out task starts).
-    ///
-    /// Must be called from within a tokio runtime: it spawns the tasks that
-    /// fan document updates out to connected peers.
+    /// `docs` when missing).
     pub fn new(
         docs: Arc<DocSet>,
         device: DeviceInfo,
@@ -292,11 +293,6 @@ impl SyncManager {
             self_ref: weak.clone(),
             generation: AtomicU64::new(0),
         });
-        {
-            let devices_doc = manager.docs.devices();
-            let mut state = manager.state.lock();
-            manager.spawn_fan_out(&mut state, Scope::Devices, devices_doc);
-        }
         for room in joined_rooms {
             manager.join_room(room);
         }
@@ -411,7 +407,7 @@ impl SyncManager {
     }
 
     /// Open a room: create its doc when missing (joining doubles as
-    /// creation), start fanning its updates out, and dial every discovered
+    /// creation) and dial every discovered
     /// peer that advertises the room. Idempotent — joining an already-joined
     /// room is a no-op. `name` must already be sanitized
     /// ([`sanitize_room_name`]); anything else is ignored with a warning,
@@ -431,8 +427,8 @@ impl SyncManager {
             if !state.joined.insert(name.to_string()) {
                 return;
             }
-            let doc = self.docs.get_or_create(&scope);
-            self.spawn_fan_out(&mut state, scope.clone(), doc);
+            // Joining doubles as creation: the room's connections look the doc up here.
+            drop(self.docs.get_or_create(&scope));
             state
                 .peers
                 .values()
@@ -445,7 +441,7 @@ impl SyncManager {
         }
     }
 
-    /// Close a room: stop its fan-out, cancel its dial loops and hang up all
+    /// Close a room: cancel its dial loops and hang up all
     /// its connections (each announced one emits a
     /// [`SyncEvent::PeerDisconnected`] carrying the room scope). Subsequent
     /// inbound HELLOs for the room are refused until it is joined again.
@@ -456,9 +452,6 @@ impl SyncManager {
             if !state.joined.remove(name) {
                 return;
             }
-            // Dropping the watch sender closes the channel, which the fan-out
-            // task treats as cancellation.
-            state.fan_outs.remove(&scope);
             let dialer_keys: Vec<ConnKey> = state
                 .dialers
                 .keys()
@@ -539,12 +532,22 @@ impl SyncManager {
         // announcements flap while a working socket keeps syncing fine.
     }
 
-    /// Serve an inbound peer connection (the axum `/sync` route hands the
-    /// upgraded socket here). The connection's scope is whatever the peer's
-    /// HELLO asks for. Runs until the connection closes.
-    pub async fn handle_inbound(self: &Arc<Self>, socket: axum::extract::ws::WebSocket) {
-        self.run_connection(PeerSocket::Inbound(Box::new(socket)), None, None)
-            .await;
+    /// Serve an inbound peer connection: the axum `/sync` route hands its
+    /// upgrade request here. The connection's scope is whatever the peer's
+    /// HELLO asks for.
+    ///
+    /// The WebSocket is capped at [`MAX_FRAME_BYTES`], since nothing a peer
+    /// sends is trusted before its HELLO is validated.
+    pub fn accept(self: &Arc<Self>, upgrade: axum::extract::ws::WebSocketUpgrade) -> Response {
+        let manager = Arc::clone(self);
+        upgrade
+            .max_message_size(MAX_FRAME_BYTES)
+            .max_frame_size(MAX_FRAME_BYTES)
+            .on_upgrade(move |socket| async move {
+                manager
+                    .run_connection(PeerSocket::inbound(socket), None, None)
+                    .await;
+            })
     }
 
     fn next_generation(&self) -> u64 {
@@ -559,21 +562,6 @@ impl SyncManager {
         }
     }
 
-    /// Start the task that forwards `scope`'s doc updates to its peers and
-    /// register its cancel handle. Caller holds the state lock.
-    fn spawn_fan_out(&self, state: &mut State, scope: Scope, doc: Arc<ClipDoc>) {
-        let updates = doc.subscribe();
-        let (cancel_tx, cancel_rx) = watch::channel(());
-        tokio::spawn(fan_out(
-            self.self_ref.clone(),
-            scope.clone(),
-            doc,
-            updates,
-            cancel_rx,
-        ));
-        state.fan_outs.insert(scope, cancel_tx);
-    }
-
     /// Tear down a connection handle that has already been removed from the
     /// registry, emitting the disconnect iff the peer had been announced.
     fn drop_connection(&self, key: &ConnKey, handle: &ConnectionHandle) {
@@ -583,99 +571,6 @@ impl SyncManager {
                 device_id: key.0.clone(),
                 scope: key.1.clone(),
             });
-        }
-    }
-
-    /// Remove and immediately tear down a connection, but only if
-    /// `generation` still identifies it — a takeover may have replaced the
-    /// entry since the caller looked at it.
-    fn force_close(&self, key: &ConnKey, generation: u64) {
-        let removed = {
-            let mut state = self.state.lock();
-            match state.connections.get(key) {
-                Some(handle) if handle.generation == generation => state.connections.remove(key),
-                _ => None,
-            }
-        };
-        if let Some(handle) = removed {
-            self.drop_connection(key, &handle);
-        }
-    }
-
-    /// Queue `frame` to every peer connected in `scope` except `skip_origin`,
-    /// without ever waiting: a peer whose outbound queue is full has not
-    /// drained hundreds of frames and is presumed wedged, so it is hung up on
-    /// the spot — reconnect plus the initial sync exchange will heal it. One
-    /// slow peer must never delay the others.
-    fn send_to_peers(&self, scope: &Scope, frame: &[u8], skip_origin: Option<&str>) {
-        let targets: Vec<(ConnKey, u64, mpsc::Sender<Vec<u8>>)> = {
-            let state = self.state.lock();
-            state
-                .connections
-                .iter()
-                .filter(|((device_id, connection_scope), _)| {
-                    connection_scope == scope && skip_origin != Some(device_id.as_str())
-                })
-                .map(|(key, conn)| (key.clone(), conn.generation, conn.outbound.clone()))
-                .collect()
-        };
-        for (key, generation, outbound) in targets {
-            match outbound.try_send(frame.to_vec()) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    tracing::debug!(peer = %key.0, "peer hung up before update was queued");
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!(peer = %key.0, scope = %key.1, "outbound queue full; hanging up on wedged peer");
-                    self.force_close(&key, generation);
-                }
-            }
-        }
-    }
-}
-
-/// Forwards every committed change of `scope`'s doc as an UPDATE frame to
-/// all peers connected in that scope except the one a change came from.
-/// `cancel` firing (or its sender being dropped) ends the task — that is how
-/// `leave_room` stops a room's fan-out.
-async fn fan_out(
-    manager: Weak<SyncManager>,
-    scope: Scope,
-    doc: Arc<ClipDoc>,
-    mut updates: broadcast::Receiver<DocUpdate>,
-    mut cancel: watch::Receiver<()>,
-) {
-    loop {
-        let received = tokio::select! {
-            _ = cancel.changed() => return,
-            received = updates.recv() => received,
-        };
-        match received {
-            Ok(update) => {
-                let Some(manager) = manager.upgrade() else {
-                    return;
-                };
-                let frame = frames::Frame::Update(update.update).encode();
-                manager.send_to_peers(&scope, &frame, update.origin.as_deref());
-            }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                let Some(manager) = manager.upgrade() else {
-                    return;
-                };
-                tracing::warn!(skipped, %scope, "doc update stream lagged; pushing full resync");
-                // The skipped updates never reached the peers, and yrs parks
-                // any later updates that depend on them, so without repair
-                // the peers diverge until their next reconnect. Push the full
-                // state as an unsolicited SYNC_STEP_2 — applying it is
-                // idempotent, so peers that missed nothing no-op — and a
-                // fresh SYNC_STEP_1 so anything the peers have for us flows
-                // back too.
-                let step2 = frames::Frame::SyncStep2(doc.snapshot()).encode();
-                manager.send_to_peers(&scope, &step2, None);
-                let step1 = frames::Frame::SyncStep1(doc.state_vector()).encode();
-                manager.send_to_peers(&scope, &step1, None);
-            }
-            Err(broadcast::error::RecvError::Closed) => return,
         }
     }
 }

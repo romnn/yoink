@@ -3,12 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use yoink_core::Scope;
+use yoink_core::{ClipEntry, Scope};
 
 const TAG_HELLO: u8 = 0x01;
-const TAG_SYNC_STEP_1: u8 = 0x02;
-const TAG_SYNC_STEP_2: u8 = 0x03;
-const TAG_UPDATE: u8 = 0x04;
+const TAG_ACCEPT: u8 = 0x02;
+const TAG_ENTRY: u8 = 0x03;
 
 /// Handshake payload exchanged as the first frame on every connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,12 +28,12 @@ fn scope_devices() -> Scope {
     Scope::Devices
 }
 
+/// A frame as received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Frame {
     Hello(Hello),
-    SyncStep1(Vec<u8>),
-    SyncStep2(Vec<u8>),
-    Update(Vec<u8>),
+    Accept,
+    Entry(ClipEntry),
 }
 
 #[derive(Debug, Error)]
@@ -43,69 +42,87 @@ pub(crate) enum FrameError {
     Empty,
     #[error("unknown frame tag {0:#04x}")]
     UnknownTag(u8),
-    #[error("malformed HELLO payload: {0}")]
-    BadHello(#[from] serde_json::Error),
+    #[error("malformed HELLO payload")]
+    BadHello(#[source] serde_json::Error),
+    #[error("ACCEPT frame with a payload")]
+    BadAccept,
+    #[error("malformed ENTRY payload")]
+    BadEntry(#[source] serde_json::Error),
 }
 
 impl Frame {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Frame::Hello(_) => "HELLO",
-            Frame::SyncStep1(_) => "SYNC_STEP_1",
-            Frame::SyncStep2(_) => "SYNC_STEP_2",
-            Frame::Update(_) => "UPDATE",
-        }
-    }
-
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        match self {
-            Frame::Hello(hello) => {
-                // A struct of two strings and an integer cannot fail to
-                // serialize, so the fallback is unreachable in practice.
-                let json = serde_json::to_vec(hello).unwrap_or_default();
-                tagged(TAG_HELLO, &json)
-            }
-            Frame::SyncStep1(payload) => tagged(TAG_SYNC_STEP_1, payload),
-            Frame::SyncStep2(payload) => tagged(TAG_SYNC_STEP_2, payload),
-            Frame::Update(payload) => tagged(TAG_UPDATE, payload),
+            Frame::Accept => "ACCEPT",
+            Frame::Entry(_) => "ENTRY",
         }
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
         let (&tag, payload) = bytes.split_first().ok_or(FrameError::Empty)?;
         match tag {
-            TAG_HELLO => Ok(Frame::Hello(serde_json::from_slice(payload)?)),
-            TAG_SYNC_STEP_1 => Ok(Frame::SyncStep1(payload.to_vec())),
-            TAG_SYNC_STEP_2 => Ok(Frame::SyncStep2(payload.to_vec())),
-            TAG_UPDATE => Ok(Frame::Update(payload.to_vec())),
+            TAG_HELLO => serde_json::from_slice(payload)
+                .map(Frame::Hello)
+                .map_err(FrameError::BadHello),
+            TAG_ACCEPT if payload.is_empty() => Ok(Frame::Accept),
+            TAG_ACCEPT => Err(FrameError::BadAccept),
+            TAG_ENTRY => serde_json::from_slice(payload)
+                .map(Frame::Entry)
+                .map_err(FrameError::BadEntry),
             other => Err(FrameError::UnknownTag(other)),
         }
     }
 }
 
-fn tagged(tag: u8, payload: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(1 + payload.len());
-    buf.push(tag);
-    buf.extend_from_slice(payload);
-    buf
+pub(crate) fn hello(hello: &Hello) -> Vec<u8> {
+    tagged_json(TAG_HELLO, hello)
+}
+
+pub(crate) fn accept() -> Vec<u8> {
+    vec![TAG_ACCEPT]
+}
+
+pub(crate) fn entry(entry: &ClipEntry) -> Vec<u8> {
+    tagged_json(TAG_ENTRY, entry)
+}
+
+fn tagged_json(tag: u8, value: &impl Serialize) -> Vec<u8> {
+    let mut frame = vec![tag];
+    // Structs of strings and integers cannot fail to serialize, and writing to a `Vec` cannot
+    // fail either.
+    // Should it happen anyway, the peer refuses the truncated frame and hangs up.
+    if let Err(err) = serde_json::to_writer(&mut frame, value) {
+        tracing::error!(%err, tag, "failed to encode a frame");
+    }
+    frame
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MAX_FRAME_BYTES;
+    use yoink_core::{DeviceInfo, MAX_ENTRY_BYTES, PROTOCOL_VERSION};
+
+    fn device() -> DeviceInfo {
+        DeviceInfo {
+            id: "dev-1".into(),
+            name: "laptop".into(),
+        }
+    }
 
     #[test]
     fn hello_roundtrip() {
         for scope in [Scope::Devices, Scope::room("attic")] {
-            let frame = Frame::Hello(Hello {
+            let sent = Hello {
                 device_id: "dev-1".into(),
                 device_name: "laptop".into(),
-                proto: 2,
+                proto: PROTOCOL_VERSION,
                 scope,
-            });
-            let bytes = frame.encode();
+            };
+            let bytes = hello(&sent);
             assert_eq!(bytes[0], TAG_HELLO);
-            assert_eq!(Frame::decode(&bytes).unwrap(), frame);
+            assert_eq!(Frame::decode(&bytes).unwrap(), Frame::Hello(sent));
         }
     }
 
@@ -141,14 +158,41 @@ mod tests {
     }
 
     #[test]
-    fn payload_frames_roundtrip() {
-        for frame in [
-            Frame::SyncStep1(vec![1, 2, 3]),
-            Frame::SyncStep2(vec![]),
-            Frame::Update(vec![0xff; 64]),
-        ] {
-            assert_eq!(Frame::decode(&frame.encode()).unwrap(), frame);
-        }
+    fn entry_roundtrip() {
+        let sent = ClipEntry::new(&device(), "héllo \u{1} \"quoted\"".into(), 7).unwrap();
+        let bytes = entry(&sent);
+        assert_eq!(bytes[0], TAG_ENTRY);
+        assert_eq!(Frame::decode(&bytes).unwrap(), Frame::Entry(sent));
+    }
+
+    /// The largest entry a device can hold fits a frame, also when every character of its
+    /// strings is one that JSON encodes worst and both numbers are as long as they get.
+    /// A peer may have made it that way, and devices relay what they hold.
+    #[test]
+    fn worst_entry_fits_a_frame() {
+        let label = "\u{1}".repeat(100);
+        let worst = ClipEntry {
+            seq: u64::MAX,
+            id: label.clone(),
+            created_at_ms: u64::MAX,
+            device_id: label.clone(),
+            device_name: label,
+            text: "\u{1}".repeat(MAX_ENTRY_BYTES - 300),
+        };
+        assert_eq!(worst.size(), MAX_ENTRY_BYTES);
+
+        let bytes = entry(&worst);
+        assert!(bytes.len() <= MAX_FRAME_BYTES, "{} bytes", bytes.len());
+        assert_eq!(Frame::decode(&bytes).unwrap(), Frame::Entry(worst));
+    }
+
+    #[test]
+    fn accept_roundtrip() {
+        assert_eq!(Frame::decode(&accept()).unwrap(), Frame::Accept);
+        assert!(matches!(
+            Frame::decode(&[TAG_ACCEPT, 1]),
+            Err(FrameError::BadAccept)
+        ));
     }
 
     #[test]
@@ -165,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_hello_json_is_rejected() {
+    fn malformed_json_is_rejected() {
         let mut bytes = vec![TAG_HELLO];
         bytes.extend_from_slice(b"not json");
         assert!(matches!(
@@ -180,5 +224,20 @@ mod tests {
             Frame::decode(&bytes),
             Err(FrameError::BadHello(_))
         ));
+
+        for payload in [
+            &b"not json"[..],
+            br#"{"id":"x"}"#,
+            br#"{"seq":-1,"id":"x","created_at_ms":0,"device_id":"d","device_name":"n","text":"t"}"#,
+            br#"{"seq":1,"id":"x","created_at_ms":0,"device_id":"d","device_name":"n","text":7}"#,
+            b"\xff\xfe",
+        ] {
+            let mut bytes = vec![TAG_ENTRY];
+            bytes.extend_from_slice(payload);
+            assert!(
+                matches!(Frame::decode(&bytes), Err(FrameError::BadEntry(_))),
+                "{payload:?} must not decode"
+            );
+        }
     }
 }
