@@ -280,6 +280,9 @@ struct ConnectionHandle {
     /// so whoever removes it knows whether a `PeerDisconnected` is owed.
     /// Only read or written under the state lock.
     announced: bool,
+    /// Whether the side with the smaller device id dialed it, which is the one to keep when both
+    /// did.
+    dialed_by_smaller_id: bool,
 }
 
 struct DialerHandle {
@@ -445,23 +448,18 @@ impl SyncManager {
             tracing::warn!(room = name, "ignoring join for unsanitized room name");
             return;
         }
-        let scope = Scope::room(name);
-        let dial_targets: Vec<String> = {
+        let peers: Vec<PeerInfo> = {
             let mut state = self.state.lock();
             if !state.joined.insert(name.to_string()) {
                 return;
             }
             // Joining doubles as creation: the room's connections look the doc up here.
-            drop(self.docs.get_or_create(&scope));
-            state
-                .peers
-                .values()
-                .filter(|peer| peer.rooms.iter().any(|room| room == name))
-                .map(|peer| peer.device_id.clone())
-                .collect()
+            drop(self.docs.get_or_create(&Scope::room(name)));
+            state.peers.values().cloned().collect()
         };
-        for device_id in dial_targets {
-            self.maybe_spawn_dialer(&device_id, &scope);
+        // Every room, since this one may have taken another's space in the announcement.
+        for peer in &peers {
+            self.dial_in_rooms(peer);
         }
     }
 
@@ -531,21 +529,16 @@ impl SyncManager {
             // rejects it.
             return;
         }
-        let device_id = peer.device_id.clone();
-        let scopes: Vec<Scope> = {
-            let mut state = self.state.lock();
-            let mut scopes = vec![Scope::Devices];
-            scopes.extend(
-                peer.rooms
-                    .iter()
-                    .filter(|room| state.joined.contains(*room))
-                    .map(Scope::room),
-            );
-            state.peers.insert(device_id.clone(), peer);
-            scopes
-        };
-        for scope in &scopes {
-            self.maybe_spawn_dialer(&device_id, scope);
+        let discovered = peer.clone();
+        self.state.lock().peers.insert(peer.device_id.clone(), peer);
+        self.maybe_spawn_dialer(&discovered.device_id, &Scope::Devices);
+        self.dial_in_rooms(&discovered);
+    }
+
+    /// Dials `peer` in every room it announces, as far as that is on us.
+    fn dial_in_rooms(&self, peer: &PeerInfo) {
+        for room in &peer.rooms {
+            self.maybe_spawn_dialer(&peer.device_id, &Scope::room(room));
         }
     }
 

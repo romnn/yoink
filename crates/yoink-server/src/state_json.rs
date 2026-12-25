@@ -192,11 +192,18 @@ impl StateSnapshot<'_> {
             Some(room) => self
                 .registry
                 .values()
-                .filter(|view| view.online && view.info.rooms.iter().any(|r| r == room))
-                .map(|view| MemberJson {
+                .map(|view| {
+                    let connected = self.scope_connected.contains(&view.info.device_id);
+                    (view, connected)
+                })
+                // A device that does not announce the room is seen in it once it is connected.
+                .filter(|(view, connected)| {
+                    *connected || (view.online && view.info.rooms.iter().any(|r| r == room))
+                })
+                .map(|(view, connected)| MemberJson {
                     id: view.info.device_id.clone(),
                     name: view.info.name.clone(),
-                    connected: self.scope_connected.contains(&view.info.device_id),
+                    connected,
                 })
                 .collect(),
         };
@@ -529,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn members_are_online_advertisers_with_room_scope_connectivity() {
+    fn members_are_online_advertisers_and_whoever_is_connected() {
         let mut registry = HashMap::new();
         registry.insert(
             "a".to_string(),
@@ -541,6 +548,7 @@ mod tests {
             peer_view("c", "Charlie", false, &["attic"]),
         );
         registry.insert("d".to_string(), peer_view("d", "Delta", true, &[]));
+        registry.insert("e".to_string(), peer_view("e", "Echo", true, &[]));
         let state = Fixture {
             scope: Scope::room("attic"),
             registry,
@@ -548,7 +556,8 @@ mod tests {
             // purpose: `peers[].connected` and `members[].connected` must not
             // leak into each other.
             devices_connected: ["b".to_string()].into(),
-            scope_connected: ["a".to_string()].into(),
+            // Echo is in the room without announcing it.
+            scope_connected: ["a".to_string(), "e".to_string()].into(),
             joined: ["attic".to_string()].into(),
             ..Fixture::default()
         }
@@ -560,6 +569,7 @@ mod tests {
             serde_json::json!([
                 {"id": "a", "name": "Alpha", "connected": true},
                 {"id": "b", "name": "Bravo", "connected": false},
+                {"id": "e", "name": "Echo", "connected": true},
             ])
         );
         let peers = state["peers"].as_array().unwrap();

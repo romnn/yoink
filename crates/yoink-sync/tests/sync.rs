@@ -812,6 +812,68 @@ async fn a_device_that_does_not_announce_its_room_connects_whatever_the_ids() {
     }
 }
 
+/// While a device still believes that another announces a room, both dial each other there. They
+/// end up with one connection rather than each closing the one the other keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_that_dial_each_other_keep_one_connection() {
+    let room = Scope::room("attic");
+    let hidden = RoomSettings {
+        joined: ["attic".to_string()].into(),
+        announce: false,
+    };
+    let mut a = stack_with_rooms("aaa", &[], &["attic"])
+        .await
+        .expect("test stack");
+    let mut z = stack_with("zzz", TrustSettings::default(), &hidden)
+        .await
+        .expect("test stack");
+    a.manager.peer_discovered(PeerInfo {
+        rooms: vec!["attic".to_string()],
+        ..peer_info(&z)
+    });
+    z.manager.peer_discovered(peer_info(&a));
+
+    // Ample time for several rounds of closing and dialing again.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for (stack, peer) in [(&mut a, "zzz"), (&mut z, "aaa")] {
+        assert_eq!(
+            stack.manager.connected(&room),
+            HashSet::from([peer.to_string()])
+        );
+        while let Ok(event) = stack.events.try_recv() {
+            assert!(
+                !matches!(event, SyncEvent::PeerDisconnected { ref scope, .. } if *scope == room),
+                "{event:?}"
+            );
+        }
+    }
+}
+
+/// Joining a room can push another one out of the announcement, and from then on it is on this
+/// device to dial there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_pushed_out_of_the_announcement_still_connects() {
+    let long = |initial: char| initial.to_string().repeat(48);
+    let last = long('z');
+    let a = stack_with_rooms("aaa", &[], &[&last])
+        .await
+        .expect("test stack");
+    let z = stack_with_rooms("zzz", &[], &[&last])
+        .await
+        .expect("test stack");
+    // Only z sees the other, so nobody dials as long as z announces the room.
+    z.manager.peer_discovered(peer_info(&a));
+
+    for initial in ['b', 'c', 'd', 'e'] {
+        z.manager.join_room(&long(initial));
+    }
+    assert!(!z.manager.announced_rooms().contains(&last));
+    wait_for("z to dial a in the room it no longer announces", || {
+        !a.manager.connected(&Scope::room(&last)).is_empty()
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unjoined_room_hello_is_refused_even_for_allowed_device() {
     // "zzz" is on the devices allowlist, which must NOT grant room access.
