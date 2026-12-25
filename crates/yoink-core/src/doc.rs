@@ -2,13 +2,14 @@
 //! number and size.
 //!
 //! A history is a set of immutable entries.
-//! Devices only ever hand each other entries, and every device keeps the same ones: it sorts
-//! what it has by [`ClipEntry`]'s order and keeps the newest up to the first entry that
-//! reaches [`MAX_HISTORY`] entries or [`MAX_HISTORY_BYTES`].
+//! Devices only ever hand each other entries, and devices that trust the same others keep the
+//! same ones: each sorts what it has by [`ClipEntry`]'s order and keeps the newest up to the
+//! first entry that reaches [`MAX_HISTORY`] entries or [`MAX_HISTORY_BYTES`].
 //! Which entries survive therefore depends only on the entries seen, never on the order or
 //! the route they arrived by, and an entry that fell out can never come back, because the
 //! oldest entry kept only ever moves up.
-//! Nothing but a newer entry removes one.
+//! Nothing but a newer entry removes one, unless this device stops trusting the one that
+//! created it.
 
 use crate::entry::now_ms;
 use crate::{ClipEntry, DeviceInfo, MAX_ENTRY_BYTES, TooLarge};
@@ -42,6 +43,8 @@ struct State {
     held: Vec<Held>,
     /// How many entries were ever inserted, which numbers them by arrival.
     arrivals: u64,
+    /// Highest [`ClipEntry::seq`] seen, also of an entry that is not kept.
+    newest_seq: u64,
 }
 
 struct Held {
@@ -56,6 +59,7 @@ impl State {
     /// Inserts `entry` and drops what no longer fits; false when the history is unchanged
     /// because it already has the entry or the entry is older than everything it keeps.
     fn insert(&mut self, entry: Arc<ClipEntry>, source: Option<u64>) -> bool {
+        self.newest_seq = self.newest_seq.max(entry.seq);
         let Err(position) = self.held.binary_search_by(|held| held.entry.cmp(&entry)) else {
             return false;
         };
@@ -110,8 +114,7 @@ impl ClipDoc {
     pub fn add_entry(&self, device: &DeviceInfo, text: String) -> Result<Arc<ClipEntry>, TooLarge> {
         let entry = {
             let mut state = self.state.lock();
-            let newest = state.held.last().map_or(0, |held| held.entry.seq);
-            let seq = newest.saturating_add(1).min(now_ms());
+            let seq = state.newest_seq.saturating_add(1).min(now_ms());
             let entry = Arc::new(ClipEntry::new(device, text, seq)?);
             state.insert(Arc::clone(&entry), None);
             entry
@@ -137,8 +140,7 @@ impl ClipDoc {
         if entry.size() > MAX_ENTRY_BYTES {
             return Err(TooLarge);
         }
-        let skew = u64::try_from(MAX_CLOCK_SKEW.as_millis()).unwrap_or(u64::MAX);
-        if entry.seq > now_ms().saturating_add(skew) {
+        if is_too_far_ahead(entry.seq) {
             return Ok(());
         }
         let inserted = self.state.lock().insert(Arc::new(entry), Some(source));
@@ -146,6 +148,23 @@ impl ClipDoc {
             self.changes.send_modify(|count| *count += 1);
         }
         Ok(())
+    }
+
+    /// Counts an entry at place `seq` that this device does not keep because it does not trust
+    /// the one that created it.
+    ///
+    /// Entries added here later still come after it on the devices that keep it.
+    pub fn pass_over(&self, seq: u64) {
+        if !is_too_far_ahead(seq) {
+            let mut state = self.state.lock();
+            state.newest_seq = state.newest_seq.max(seq);
+        }
+    }
+
+    /// Removes every entry that the device `device_id` created.
+    pub fn remove_entries_of(&self, device_id: &str) {
+        let mut state = self.state.lock();
+        state.held.retain(|held| held.entry.device_id != device_id);
     }
 
     /// All entries, oldest first.
@@ -185,6 +204,13 @@ impl ClipDoc {
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
+}
+
+/// Whether `seq` is above this device's clock by more than [`MAX_CLOCK_SKEW`], see
+/// [`ClipDoc::merge`].
+fn is_too_far_ahead(seq: u64) -> bool {
+    let skew = u64::try_from(MAX_CLOCK_SKEW.as_millis()).unwrap_or(u64::MAX);
+    seq > now_ms().saturating_add(skew)
 }
 
 impl Default for ClipDoc {
@@ -547,6 +573,40 @@ mod tests {
             "late and old"
         );
         assert!(doc.next_for_peer(&mut cursor, 1).is_none());
+    }
+
+    /// An entry that is not kept takes no space and wakes nobody, and what this device adds
+    /// afterwards still comes after it on a device that has both.
+    #[test]
+    fn an_entry_passed_over_leaves_only_its_place() {
+        let doc = ClipDoc::new();
+        doc.add_entry(&device("a"), "mine".into()).unwrap();
+        let changes = doc.subscribe();
+
+        let hidden = entry(50, "hidden");
+        doc.pass_over(hidden.seq);
+        assert_eq!(texts(&doc), ["mine"]);
+        assert!(!changes.has_changed().unwrap());
+
+        doc.add_entry(&device("a"), "mine again".into()).unwrap();
+        doc.merge(hidden, 1).unwrap();
+        assert_eq!(texts(&doc), ["mine", "hidden", "mine again"]);
+
+        // A place no history reaches by counting is not counted either.
+        doc.pass_over(u64::MAX);
+        let next = doc.add_entry(&device("a"), "next".into()).unwrap();
+        assert_eq!(next.seq, 52);
+    }
+
+    #[test]
+    fn entries_of_one_device_can_be_removed() {
+        let doc = ClipDoc::new();
+        for (id, text) in [("a", "a1"), ("b", "b1"), ("a", "a2")] {
+            doc.add_entry(&device(id), text.into()).unwrap();
+        }
+
+        doc.remove_entries_of("a");
+        assert_eq!(texts(&doc), ["b1"]);
     }
 
     #[test]
