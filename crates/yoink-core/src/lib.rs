@@ -30,6 +30,10 @@ pub const MAX_HISTORY: u32 = 200;
 
 /// Most bytes the shared history may take once encoded for a peer, so that it always fits into
 /// one sync frame.
+///
+/// Older entries are pruned to stay within it.
+/// A deletion reaches every device, so devices with different limits would all end up with the
+/// smallest one.
 pub const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Most bytes of text a device may add as one entry, so that a single large copy cannot push out
