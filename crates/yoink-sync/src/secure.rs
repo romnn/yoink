@@ -78,6 +78,13 @@ impl fmt::Debug for DeviceKey {
     }
 }
 
+/// Whether every secret leads to the same result with `public_key`.
+///
+/// Whoever claims such a key passes for its owner without a secret.
+fn is_low_order(public_key: &[u8; 32]) -> bool {
+    MontgomeryPoint(*public_key).mul_clamped([0; 32]) == MontgomeryPoint([0; 32])
+}
+
 fn device_id(public_key: &[u8]) -> String {
     public_key
         .iter()
@@ -95,6 +102,8 @@ pub(crate) enum HandshakeError {
     OtherVersion,
     #[error("the peer did not identify itself")]
     Anonymous,
+    #[error("the peer uses a public key that nobody can own")]
+    LowOrderKey,
     #[error("the handshake failed: {0}")]
     Noise(#[from] snow::Error),
 }
@@ -146,8 +155,12 @@ impl SecureSocket {
         mut socket: PeerSocket,
         key: &DeviceKey,
     ) -> Result<Self, HandshakeError> {
-        let builder =
-            snow::Builder::new(NOISE_PROTOCOL.parse()?).local_private_key(key.as_bytes())?;
+        // Both ends mix this into the handshake, which fails if somebody on the way changed the
+        // version of either.
+        let prologue = [b"yoink".as_slice(), &[PROTOCOL_VERSION]].concat();
+        let builder = snow::Builder::new(NOISE_PROTOCOL.parse()?)
+            .prologue(&prologue)?
+            .local_private_key(key.as_bytes())?;
         let mut noise = match &socket.sink {
             PeerSink::Outbound(_) => builder.build_initiator()?,
             PeerSink::Inbound(_) => builder.build_responder()?,
@@ -175,10 +188,14 @@ impl SecureSocket {
                 };
             }
         }
-        let peer_id = noise
+        let public_key = noise
             .get_remote_static()
-            .map(device_id)
+            .and_then(|key| key.try_into().ok())
             .ok_or(HandshakeError::Anonymous)?;
+        if is_low_order(public_key) {
+            return Err(HandshakeError::LowOrderKey);
+        }
+        let peer_id = device_id(public_key);
         let cipher = Arc::new(noise.into_stateless_transport_mode()?);
         Ok(Self {
             sink: SecureSink {
@@ -258,7 +275,7 @@ impl Messages {
             return Err(OpenError::Truncated);
         }
         let mut frame = Vec::with_capacity(sealed.len());
-        let mut chunk = vec![0; MAX_SEALED_CHUNK];
+        let mut chunk = vec![0; sealed.len().min(MAX_SEALED_CHUNK)];
         for message in sealed.chunks(MAX_SEALED_CHUNK) {
             let len = self.cipher.read_message(self.next, message, &mut chunk)?;
             self.next += 1;
@@ -317,6 +334,24 @@ mod tests {
             b.open(&sealed[..MAX_SEALED_CHUNK]),
             Err(OpenError::Truncated)
         ));
+    }
+
+    /// The three points of low order that are smaller than the field, and an ordinary key.
+    #[test]
+    fn a_key_that_nobody_can_own_is_recognized() {
+        let order_eight = [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ];
+        let mut one = [0; 32];
+        one[0] = 1;
+        for public_key in [[0; 32], one, order_eight] {
+            assert!(is_low_order(&public_key), "{}", device_id(&public_key));
+        }
+        let key = DeviceKey::generate().unwrap();
+        let public_key = MontgomeryPoint::mul_base_clamped(key.0).to_bytes();
+        assert!(!is_low_order(&public_key));
     }
 
     #[test]

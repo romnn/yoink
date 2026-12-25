@@ -3,8 +3,9 @@
 //! events or commands into it through channels.
 //!
 //! Clipboard history is deliberately **not** persisted: restarting yoink
-//! clears every scope's history. Only the config (device id, name, the
-//! paired/blocked device lists and joined-room names) is written to disk.
+//! clears every scope's history. Only the config (name, the paired/blocked
+//! device lists and joined-room names) is written to disk, besides the key
+//! that is this device's identity.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;

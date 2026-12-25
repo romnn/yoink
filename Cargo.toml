@@ -84,6 +84,7 @@ snow = { version = "0.10.3", default-features = false, features = [
 # which tokio's TcpSocket does not expose.
 socket2 = "0.6.4"
 strum = { version = "0.28.0", features = ["derive"] }
+tempfile = "3.27.0"
 thiserror = "2.0.18"
 tokio = { version = "1.52.3", features = ["full"] }
 tokio-tungstenite = "0.29.0"

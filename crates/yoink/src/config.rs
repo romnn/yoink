@@ -102,24 +102,35 @@ pub(crate) fn load(dir: &Path) -> anyhow::Result<UsableConfig> {
 /// damaged is an error rather than a reason to make a new one.
 pub(crate) fn load_or_create_key(dir: &Path) -> anyhow::Result<DeviceKey> {
     let path = dir.join(KEY_FILE);
-    match std::fs::read(&path) {
-        Ok(bytes) => <[u8; 32]>::try_from(bytes)
-            .map(DeviceKey::from_bytes)
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "device key {} is damaged; restore it or remove it \
-                     (after removing it, pair this device again everywhere)",
-                    path.display()
-                )
-            }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let key = DeviceKey::generate().context("failed to generate a device key")?;
-            write_atomic(&path, key.as_bytes())?;
-            Ok(key)
-        }
-        Err(err) => {
-            Err(err).with_context(|| format!("failed to read device key {}", path.display()))
-        }
+    let exists = path.try_exists();
+    if !exists.with_context(|| format!("failed to read device key {}", path.display()))? {
+        create_key(dir, &path)
+            .with_context(|| format!("failed to create device key {}", path.display()))?;
+    }
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("failed to read device key {}", path.display()))?;
+    <[u8; 32]>::try_from(bytes)
+        .map(DeviceKey::from_bytes)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "device key {} is damaged; restore it or remove it \
+                 (after removing it, pair this device again everywhere)",
+                path.display()
+            )
+        })
+}
+
+/// Create the device key at `path`, or leave the one another yoink created there meanwhile.
+///
+/// The file is complete once it has its name, and only this user may read it.
+fn create_key(dir: &Path, path: &Path) -> anyhow::Result<()> {
+    let key = DeviceKey::generate()?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(key.as_bytes())?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Err(err) if err.error.kind() != std::io::ErrorKind::AlreadyExists => Err(err.error.into()),
+        _ => Ok(()),
     }
 }
 
@@ -129,7 +140,12 @@ pub(crate) fn load_or_create_key(dir: &Path) -> anyhow::Result<DeviceKey> {
 /// be paired or blocked again.
 fn drop_unprovable_ids(ids: &mut Vec<String>) -> bool {
     let before = ids.len();
-    ids.retain(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    ids.retain(|id| {
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    });
     ids.len() != before
 }
 
@@ -157,15 +173,7 @@ fn sanitize_rooms(rooms: &[String]) -> Vec<String> {
 /// leave a truncated file behind.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let tmp = tmp_path(path);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    // The device key is a secret, so only this user may read what is written here.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(bytes))
-        .with_context(|| format!("failed to write {}", tmp.display()))?;
+    std::fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
 }
 
@@ -223,6 +231,23 @@ mod tests {
             let metadata = std::fs::metadata(dir.path().join(KEY_FILE)).unwrap();
             assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    /// Every yoink that starts for the first time at once ends up with the key that is on disk.
+    #[test]
+    fn first_starts_at_once_agree_on_the_device_key() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let keys: Vec<DeviceKey> = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| load_or_create_key(dir.path()).unwrap()))
+                .collect();
+            let keys = starts.into_iter().map(|start| start.join().unwrap());
+            keys.collect()
+        });
+        let stored = load_or_create_key(dir.path()).unwrap();
+        assert!(keys.iter().all(|key| *key == stored));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

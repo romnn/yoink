@@ -1,7 +1,7 @@
 //! Outbound connection establishment with reconnect backoff, one dial loop
 //! per `(peer, scope)`.
 
-use crate::connection::ConnectionOutcome;
+use crate::connection::{ConnectionOutcome, Dialed};
 use crate::socket::PeerSocket;
 use crate::{ConnKey, DialerHandle, MAX_MESSAGE_BYTES, State, SyncManager};
 use std::net::{IpAddr, SocketAddr};
@@ -162,8 +162,11 @@ async fn dial_loop(
                     manager
                         .run_connection(
                             PeerSocket::outbound(stream),
-                            Some(scope.clone()),
-                            Some(generation),
+                            Some(Dialed {
+                                peer_id: peer_id.clone(),
+                                scope: scope.clone(),
+                                dialer: generation,
+                            }),
                         )
                         .await,
                 ),

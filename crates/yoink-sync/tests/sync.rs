@@ -254,8 +254,16 @@ async fn raw_socket(addr: SocketAddr) -> Option<RawSocket> {
 /// Connect as the device the tests call `name` and prove it with its key. `None` if the
 /// handshake fails.
 async fn raw_connect(addr: SocketAddr, name: &str) -> Option<RawClient> {
+    raw_connect_as_version(addr, name, PROTOCOL_VERSION).await
+}
+
+/// [`raw_connect`] with a handshake that is about `version`, whatever the messages say.
+async fn raw_connect_as_version(addr: SocketAddr, name: &str, version: u8) -> Option<RawClient> {
     let mut socket = raw_socket(addr).await?;
+    let prologue = [b"yoink".as_slice(), &[version]].concat();
     let mut noise = snow::Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().ok()?)
+        .prologue(&prologue)
+        .ok()?
         .local_private_key(KEYS.get(name)?.as_bytes())
         .ok()?
         .build_initiator()
@@ -532,22 +540,27 @@ async fn claiming_the_id_of_a_paired_device_is_refused() {
     }
 }
 
-/// An impostor can also announce the paired device's id and wait to be dialed.
+/// An impostor can also announce the id of another device and wait to be dialed. It gets nothing,
+/// even where it could sync under its own id.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_device_announcing_the_id_of_a_paired_one_gets_nothing() {
-    let a = stack("aaa", &["bbb"]).await.expect("test stack");
-    let impostor = trusting_stack("zzz").await.expect("test stack");
-    a.doc.add_entry(&a.device, "secret".into()).unwrap();
+async fn a_dial_is_for_the_announced_device_alone() {
+    for a in [
+        stack("aaa", &["bbb"]).await.expect("test stack"),
+        trusting_stack("aaa").await.expect("test stack"),
+    ] {
+        let impostor = trusting_stack("zzz").await.expect("test stack");
+        a.doc.add_entry(&a.device, "secret".into()).unwrap();
 
-    a.manager.peer_discovered(PeerInfo {
-        device_id: id("bbb"),
-        ..peer_info(&impostor)
-    });
-    // Ample time for several attempts.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+        a.manager.peer_discovered(PeerInfo {
+            device_id: id("bbb"),
+            ..peer_info(&impostor)
+        });
+        // Ample time for several attempts.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    assert!(a.manager.connected(&Scope::Devices).is_empty());
-    assert_eq!(texts(&impostor.doc), [] as [&str; 0]);
+        assert!(a.manager.connected(&Scope::Devices).is_empty());
+        assert_eq!(texts(&impostor.doc), [] as [&str; 0]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1441,26 +1454,8 @@ async fn peer_cannot_grow_the_history_past_its_bounds() {
     assert!(bytes(&a.doc) < MAX_HISTORY_BYTES + MAX_ENTRY_BYTES);
 }
 
-/// Frames no device sends end the connection they came on and change nothing: the history
-/// stays as it was, and a connection to another device keeps working.
-#[tokio::test(flavor = "multi_thread")]
-async fn bad_frames_end_only_the_connection_that_sent_them() {
-    let mut a = trusting_stack("aaa").await.expect("test stack");
-    let mut b = trusting_stack("bbb").await.expect("test stack");
-    connect_mutually(&a, &b);
-    expect_event(
-        &mut a.events,
-        connected_event("bbb", "device-bbb", Scope::Devices),
-    )
-    .await;
-    expect_event(
-        &mut b.events,
-        connected_event("aaa", "device-aaa", Scope::Devices),
-    )
-    .await;
-    a.doc.add_entry(&a.device, "kept".into()).unwrap();
-    wait_for("the first copy to reach b", || has(&b.doc, "kept")).await;
-
+/// What no device sends once it is connected, each with a description.
+fn bad_frames() -> Vec<(&'static str, Vec<u8>)> {
     let too_large = {
         let mut entry = grown_to_the_limit(peer_entry("zzz", 9, "too large"));
         entry.text.push('x');
@@ -1471,7 +1466,7 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
         entry.device_name = "x".repeat(MAX_ENTRY_BYTES);
         entry
     };
-    let bad_frames = [
+    vec![
         ("unknown tag", vec![0x7f, 1, 2]),
         ("empty frame", Vec::new()),
         ("second HELLO", hello_frame("raw", "devices")),
@@ -1493,8 +1488,30 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
             "frame over the frame limit",
             vec![TAG_ENTRY; MAX_FRAME_BYTES + 1],
         ),
-    ];
-    for (what, frame) in bad_frames {
+    ]
+}
+
+/// Frames no device sends end the connection they came on and change nothing: the history
+/// stays as it was, and a connection to another device keeps working.
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_frames_end_only_the_connection_that_sent_them() {
+    let mut a = trusting_stack("aaa").await.expect("test stack");
+    let mut b = trusting_stack("bbb").await.expect("test stack");
+    connect_mutually(&a, &b);
+    expect_event(
+        &mut a.events,
+        connected_event("bbb", "device-bbb", Scope::Devices),
+    )
+    .await;
+    expect_event(
+        &mut b.events,
+        connected_event("aaa", "device-aaa", Scope::Devices),
+    )
+    .await;
+    a.doc.add_entry(&a.device, "kept".into()).unwrap();
+    wait_for("the first copy to reach b", || has(&b.doc, "kept")).await;
+
+    for (what, frame) in bad_frames() {
         let mut client = raw_connect(a.addr, "zzz")
             .await
             .expect("connect to test stack");
@@ -1604,6 +1621,9 @@ async fn other_protocol_versions_are_refused() {
             .unwrap();
         assert_eq!(socket_recv(&mut socket).await, None);
     }
+    // Somebody on the way made the messages of another version look like this one's.
+    let client = raw_connect_as_version(a.addr, "zzz", PROTOCOL_VERSION + 1).await;
+    assert!(client.is_none());
     if let Ok(event) = a.events.try_recv() {
         panic!("no events may be emitted for a refused version: {event:?}");
     }

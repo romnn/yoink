@@ -606,7 +606,7 @@ impl SyncManager {
             .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
                 manager
-                    .run_connection(PeerSocket::inbound(socket), None, None)
+                    .run_connection(PeerSocket::inbound(socket), None)
                     .await;
             })
     }

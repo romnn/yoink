@@ -80,11 +80,14 @@ mode, and no mDNS advertisement of our joined room names.
 
 A device's id is its public key. Every sync connection starts with a Noise `XX`
 handshake that proves both ids, and is encrypted from then on, so nobody can
-take the place of a paired device or listen in on a connection. What mDNS
-announces, names included, stays unproven until a device connects; the first
-pairing is therefore trust on first use, and the UI shows the keys to compare.
-An entry names the device that created it, and only the devices that pass it on
-vouch for that. Blocking is weaker than pairing: a blocked device that makes
-itself a new key is a new device.
+take the place of a paired device or listen in on a connection. Before a
+connection, mDNS is only a hint: a dial that another device answers is closed.
+The first pairing is trust on first use, and the UI shows the keys to compare.
+
+Two things stay unproven. A device's name is whatever it calls itself, and an
+entry says which device created it without a proof, so whoever may hand you
+entries can put another device's id on one: your own devices in the personal
+scope, and anyone in a room. That, and that a blocked device can make itself a
+new key, makes blocking weaker than pairing.
 
 On the roadmap: optional room codes, so that a room can be closed to strangers.
