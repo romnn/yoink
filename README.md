@@ -55,9 +55,9 @@ show up under "Rooms on this network" on every instance for one-click join,
 and several rooms can be active at once.
 
 Under `--untrusted`, yoink still lets you join and use rooms, but it does not
-advertise your joined room names over mDNS. Other devices will not discover
-your rooms from your announcement; share the room URL out of band when you
-want someone to join.
+advertise your joined room names over mDNS. You connect to everyone in the room
+whose yoink does advertise it. Two devices that both run with `--untrusted`
+cannot see each other's rooms, so they never meet in one.
 
 Rooms are deliberately different from device sharing: your OS clipboard is
 **never** captured into a room or auto-applied from one. Everything in a room

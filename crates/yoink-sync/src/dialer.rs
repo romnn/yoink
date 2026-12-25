@@ -24,21 +24,30 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// to [`MAX_BACKOFF`].
 pub(crate) const REDIAL_DELAY: Duration = INITIAL_BACKOFF;
 
-/// Whether `scope` should be dialed for `peer` at all: the personal scope
-/// trusts the LAN by default (blocked devices excluded) or uses the allowlist
-/// under `--require-pairing`; for a room, our own membership plus the peer
-/// advertising the room over mDNS (device trust deliberately plays no part in
-/// rooms).
-fn scope_eligible(state: &State, peer: &PeerInfo, scope: &Scope) -> bool {
-    match scope {
-        Scope::Devices => state.devices_trusted(&peer.device_id),
-        Scope::Room(name) => {
-            state.joined.contains(name) && peer.rooms.iter().any(|room| room == name)
+impl SyncManager {
+    /// Whether it is on us to dial `peer` in `scope`.
+    ///
+    /// The peer has to be one we sync with there: the personal scope trusts the
+    /// LAN by default (blocked devices excluded) or uses the allowlist under
+    /// `--require-pairing`; a room takes our own membership plus the peer
+    /// advertising the room over mDNS (device trust deliberately plays no part
+    /// in rooms).
+    ///
+    /// Of two devices that can both dial, only the one with the smaller id does,
+    /// so that they do not end up with two connections. A peer cannot dial us in
+    /// a room it does not see us in.
+    fn should_dial(&self, state: &State, peer: &PeerInfo, scope: &Scope) -> bool {
+        let smaller_id = self.device.id < peer.device_id;
+        match scope {
+            Scope::Devices => smaller_id && state.devices_trusted(&peer.device_id),
+            Scope::Room(name) => {
+                state.joined.contains(name)
+                    && peer.rooms.contains(name)
+                    && (smaller_id || !state.announced_rooms().contains(&name.as_str()))
+            }
         }
     }
-}
 
-impl SyncManager {
     pub(crate) fn maybe_spawn_dialer(&self, peer_id: &str, scope: &Scope) {
         self.maybe_spawn_dialer_after(peer_id, scope, Duration::ZERO);
     }
@@ -48,16 +57,11 @@ impl SyncManager {
     /// connected nor already being dialed in it. The loop makes its first
     /// attempt after `delay`.
     pub(crate) fn maybe_spawn_dialer_after(&self, peer_id: &str, scope: &Scope, delay: Duration) {
-        // Dial rule: only the side with the smaller device id dials, the
-        // other side waits for the inbound connection.
-        if self.device.id.as_str() >= peer_id {
-            return;
-        }
         let mut state = self.state.lock();
         let eligible = state
             .peers
             .get(peer_id)
-            .is_some_and(|peer| scope_eligible(&state, peer, scope));
+            .is_some_and(|peer| self.should_dial(&state, peer, scope));
         let key: ConnKey = (peer_id.to_string(), scope.clone());
         if !eligible || state.connections.contains_key(&key) || state.dialers.contains_key(&key) {
             return;
@@ -94,7 +98,7 @@ impl SyncManager {
         state
             .peers
             .get(peer_id)
-            .filter(|peer| scope_eligible(&state, peer, scope))
+            .filter(|peer| self.should_dial(&state, peer, scope))
             .cloned()
     }
 

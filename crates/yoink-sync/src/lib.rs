@@ -72,7 +72,10 @@
 //!
 //! Both sides of a peer pair may discover each other, so to avoid duplicate
 //! connections only the side with the lexicographically *smaller* device id
-//! dials; the other side waits for the inbound connection. Dialing is per
+//! dials; the other side waits for the inbound connection. The exception is a
+//! room this device is in but does not announce: the peer cannot know about
+//! it and will not dial, so this device does, whatever the ids. Two devices
+//! that both do not announce a room never find each other in it. Dialing is per
 //! `(peer, scope)`: a peer is dialed in the `devices` scope when it is
 //! trusted (not blocked by default, or paired under `--require-pairing`), and
 //! in a room scope when the room is in our joined
@@ -191,6 +194,15 @@ pub struct TrustSettings {
     pub blocked: HashSet<String>,
 }
 
+/// The rooms a [`SyncManager`] starts out in, and whether peers get to know.
+#[derive(Debug, Clone, Default)]
+pub struct RoomSettings {
+    /// Sanitized names of the rooms to join.
+    pub joined: HashSet<String>,
+    /// Whether to announce joined rooms on the network. Off under `--untrusted`.
+    pub announce: bool,
+}
+
 /// Connections and dial loops are keyed per peer *and* scope: one device may
 /// hold a devices connection and several room connections at once, each
 /// syncing its own document.
@@ -209,6 +221,8 @@ struct State {
     /// Names of the rooms this instance currently has open. Governs which
     /// room HELLOs are accepted and which room scopes are dialed.
     joined: HashSet<String>,
+    /// Whether joined rooms are announced at all.
+    announce_rooms: bool,
     peers: HashMap<String, PeerInfo>,
     connections: HashMap<ConnKey, ConnectionHandle>,
     dialers: HashMap<ConnKey, DialerHandle>,
@@ -224,6 +238,15 @@ impl State {
             self.allowed.contains(device_id)
         } else {
             !self.blocked.contains(device_id)
+        }
+    }
+
+    /// The joined rooms that peers can learn of from our announcement.
+    fn announced_rooms(&self) -> Vec<&str> {
+        if self.announce_rooms {
+            yoink_discovery::rooms_that_fit(&self.joined)
+        } else {
+            Vec::new()
         }
     }
 }
@@ -269,7 +292,7 @@ struct DialerHandle {
 
 impl SyncManager {
     /// `trust` seeds the personal-scope trust model (allowlist vs. trust-the-
-    /// LAN, plus the persisted paired/blocked sets) and `joined_rooms` the
+    /// LAN, plus the persisted paired/blocked sets) and `rooms` the
     /// room membership; every seeded room is joined exactly as if
     /// [`SyncManager::join_room`] had been called (its doc is created in
     /// `docs` when missing).
@@ -277,7 +300,7 @@ impl SyncManager {
         docs: Arc<DocSet>,
         device: DeviceInfo,
         trust: TrustSettings,
-        joined_rooms: &HashSet<String>,
+        rooms: &RoomSettings,
     ) -> (Arc<Self>, mpsc::Receiver<SyncEvent>) {
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
         let manager = Arc::new_cyclic(|weak| Self {
@@ -287,13 +310,14 @@ impl SyncManager {
                 require_pairing: trust.require_pairing,
                 allowed: trust.allowed,
                 blocked: trust.blocked,
+                announce_rooms: rooms.announce,
                 ..State::default()
             }),
             events: events_tx,
             self_ref: weak.clone(),
             generation: AtomicU64::new(0),
         });
-        for room in joined_rooms {
+        for room in &rooms.joined {
             manager.join_room(room);
         }
         (manager, events_rx)
@@ -439,6 +463,22 @@ impl SyncManager {
         for device_id in dial_targets {
             self.maybe_spawn_dialer(&device_id, &scope);
         }
+    }
+
+    /// The rooms to announce on the network, sorted: the joined ones, as far as an
+    /// announcement has space for them, or none if rooms are not announced.
+    #[must_use]
+    pub fn announced_rooms(&self) -> Vec<String> {
+        let state = self.state.lock();
+        let rooms = state.announced_rooms();
+        if state.announce_rooms && rooms.len() < state.joined.len() {
+            tracing::warn!(
+                announced = rooms.len(),
+                joined = state.joined.len(),
+                "too many joined rooms to announce them all"
+            );
+        }
+        rooms.into_iter().map(str::to_string).collect()
     }
 
     /// Close a room: cancel its dial loops and hang up all

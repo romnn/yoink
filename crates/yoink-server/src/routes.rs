@@ -241,14 +241,14 @@ mod tests {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap};
     use std::net::SocketAddr;
     use std::sync::Arc;
     use tokio::sync::{broadcast, mpsc};
     use tower::ServiceExt;
     use yoink_core::{DeviceInfo, DocSet, ShareMode};
     use yoink_discovery::PeerInfo;
-    use yoink_sync::{SyncManager, TrustSettings};
+    use yoink_sync::{RoomSettings, SyncManager, TrustSettings};
 
     /// A full production router around a self-contained [`ServerCtx`], serving the UI to
     /// this machine only.
@@ -277,7 +277,7 @@ mod tests {
             docs.clone(),
             device.clone(),
             TrustSettings::default(),
-            &HashSet::new(),
+            &RoomSettings::default(),
         );
         let (commands, _commands_rx) = mpsc::channel(8);
         let (notify, _) = broadcast::channel(8);

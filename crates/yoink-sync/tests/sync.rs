@@ -16,7 +16,7 @@ use yoink_core::{
     PROTOCOL_VERSION, Scope,
 };
 use yoink_discovery::PeerInfo;
-use yoink_sync::{MAX_FRAME_BYTES, SyncEvent, SyncManager, TrustSettings};
+use yoink_sync::{MAX_FRAME_BYTES, RoomSettings, SyncEvent, SyncManager, TrustSettings};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -69,13 +69,24 @@ async fn stack_with_trust(
     trust: TrustSettings,
     rooms: &[&str],
 ) -> Result<Stack, std::io::Error> {
+    let rooms = RoomSettings {
+        joined: rooms.iter().map(ToString::to_string).collect(),
+        announce: true,
+    };
+    stack_with(id, trust, &rooms).await
+}
+
+async fn stack_with(
+    id: &str,
+    trust: TrustSettings,
+    rooms: &RoomSettings,
+) -> Result<Stack, std::io::Error> {
     let docs = Arc::new(DocSet::new());
     let device = DeviceInfo {
         id: id.to_string(),
         name: format!("device-{id}"),
     };
-    let joined: HashSet<String> = rooms.iter().map(ToString::to_string).collect();
-    let (manager, events) = SyncManager::new(docs.clone(), device.clone(), trust, &joined);
+    let (manager, events) = SyncManager::new(docs.clone(), device.clone(), trust, rooms);
 
     let app = axum::Router::new()
         .route("/sync", axum::routing::any(sync_route))
@@ -89,7 +100,7 @@ async fn stack_with_trust(
     Ok(Stack {
         doc: docs.devices(),
         docs,
-        rooms: rooms.iter().map(ToString::to_string).collect(),
+        rooms: manager.announced_rooms(),
         device,
         manager,
         events,
@@ -770,6 +781,35 @@ async fn room_syncs_between_strangers_without_touching_devices() {
     assert!(b.manager.connected(&Scope::Devices).is_empty());
     assert_eq!(texts(&a.doc), Vec::<String>::new());
     assert_eq!(texts(&b.doc), Vec::<String>::new());
+}
+
+/// A device that keeps its rooms to itself sees who else is in one, but nobody sees it, so it
+/// has to dial whichever id is smaller.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_does_not_announce_its_room_connects_whatever_the_ids() {
+    let room = Scope::room("attic");
+    for (hidden, announcing) in [("aaa", "zzz"), ("zzz", "aaa")] {
+        let rooms = RoomSettings {
+            joined: ["attic".to_string()].into(),
+            announce: false,
+        };
+        let trust = TrustSettings {
+            require_pairing: true,
+            ..TrustSettings::default()
+        };
+        let a = stack_with(hidden, trust, &rooms).await.expect("test stack");
+        let b = stack_with_rooms(announcing, &[], &["attic"])
+            .await
+            .expect("test stack");
+        connect_mutually(&a, &b);
+
+        let b_room = b.docs.get(&room).unwrap();
+        b_room.add_entry(&b.device, "hi".into()).unwrap();
+        wait_for("the room entry to reach the hidden device", || {
+            a.docs.get(&room).unwrap().entries().len() == 1
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

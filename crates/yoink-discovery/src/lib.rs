@@ -23,10 +23,8 @@ pub const SERVICE_TYPE: &str = "_yoink._tcp.local.";
 const PROTOCOL_VERSION: u32 = 2;
 
 /// Budget for the TXT `rooms` value. TXT records are size-constrained
-/// (individual strings cap at 255 bytes), so advertise only as many room
-/// names as fit and log the rest; membership still works for un-advertised
-/// rooms when the peer learns of them another way (e.g. the user types the
-/// room URL).
+/// (individual strings cap at 255 bytes), so an announcement holds only as
+/// many room names as fit.
 const ROOMS_TXT_BUDGET: usize = 200;
 
 /// How many translated events may queue up before the bridge task awaits the
@@ -267,28 +265,28 @@ async fn bridge_events(
     tracing::debug!("mDNS event bridge task exiting");
 }
 
-/// Comma-join room names (they are sanitized, so commas cannot occur in
-/// them), newest-name-last, dropping names past the TXT budget.
-fn encode_rooms(rooms: &[String]) -> String {
-    let mut names: Vec<&str> = rooms.iter().map(String::as_str).collect();
+/// Returns the room names an announcement has space for, sorted.
+///
+/// A peer learns only of these, so it cannot know that this device is in any other room.
+#[must_use]
+pub fn rooms_that_fit<'a>(rooms: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
+    let mut names: Vec<&str> = rooms.into_iter().map(String::as_str).collect();
     names.sort_unstable();
     names.dedup();
-    let mut encoded = String::new();
-    for name in names {
-        let extra = name.len() + usize::from(!encoded.is_empty());
-        if encoded.len() + extra > ROOMS_TXT_BUDGET {
-            tracing::warn!(
-                dropped = name,
-                "room list exceeds mDNS TXT budget; not advertising remaining rooms"
-            );
-            break;
-        }
-        if !encoded.is_empty() {
-            encoded.push(',');
-        }
-        encoded.push_str(name);
-    }
-    encoded
+    let mut used = 0;
+    names
+        .into_iter()
+        .take_while(|name| {
+            // Each name but the first follows a comma.
+            used += name.len() + usize::from(used > 0);
+            used <= ROOMS_TXT_BUDGET
+        })
+        .collect()
+}
+
+/// Comma-join room names; they are sanitized, so commas cannot occur in them.
+fn encode_rooms(rooms: &[String]) -> String {
+    rooms_that_fit(rooms).join(",")
 }
 
 fn announcement(resolved: &ResolvedService) -> Announcement {
@@ -338,7 +336,18 @@ fn dns_safe_label(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::dns_safe_label;
+    use super::{ROOMS_TXT_BUDGET, dns_safe_label, encode_rooms, rooms_that_fit};
+
+    #[test]
+    fn an_announcement_holds_the_rooms_that_fit() {
+        let rooms: Vec<String> = (0..9).rev().map(|i| format!("{i:r<48}")).collect();
+        let fitting = rooms_that_fit(&rooms);
+        assert_eq!(fitting, [&rooms[8], &rooms[7], &rooms[6], &rooms[5]]);
+
+        let encoded = encode_rooms(&rooms);
+        assert!(encoded.len() <= ROOMS_TXT_BUDGET);
+        assert_eq!(encoded.split(',').collect::<Vec<_>>(), fitting);
+    }
 
     #[test]
     fn dns_safe_label_sanitizes() {
