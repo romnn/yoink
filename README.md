@@ -45,6 +45,12 @@ two-way clipboard mirror. Use **Block** for a device you do not want to sync
 with, or start with `--require-pairing` to switch to an explicit pair/unpair
 allowlist.
 
+Blocking removes what the device has shared and keeps out what it shares later,
+even when another device passes it on to you. It does not keep what you share
+away from the blocked device as long as one of your other devices still syncs
+with it, so block it there as well. The same goes for a device you have not
+paired under `--require-pairing`.
+
 ## Rooms
 
 Besides the personal devices view, any URL is a **room**: open

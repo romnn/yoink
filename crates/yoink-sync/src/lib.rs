@@ -23,7 +23,8 @@
 //! a device keeps of the entries it is handed is decided by its
 //! [`ClipDoc`] alone, the same way on every device, so the
 //! order and the route entries arrive by do not matter and sending one twice
-//! changes nothing.
+//! changes nothing. In the personal scope a device keeps, and passes on, only
+//! entries that it or a device it trusts has created.
 //!
 //! Handshake: the dialing side sends HELLO immediately after connecting,
 //! carrying the scope it wants to sync; the accepting side answers with its
@@ -84,7 +85,8 @@
 //! connection ends the dialer retries after 1s with the backoff reset.
 //!
 //! Distrusting a device (blocking it, or unpairing it under
-//! `--require-pairing`) hangs up and stops dialing only its `devices`-scope
+//! `--require-pairing`) removes its entries from the personal history, and
+//! hangs up and stops dialing only its `devices`-scope
 //! connection; room connections to the same device survive, because trust
 //! does not govern rooms. Leaving a room cancels the room's dial loops and
 //! hangs up all its connections.
@@ -313,7 +315,8 @@ impl SyncManager {
     /// Change whether `device_id` is trusted for the `devices` scope. Under
     /// the default trust model this unblocks (`trusted = true`) or blocks it;
     /// under `--require-pairing` it pairs or unpairs it. Becoming distrusted
-    /// disconnects any live devices-scope connection and stops dialing;
+    /// disconnects any live devices-scope connection, stops dialing and
+    /// removes the device's entries from the personal history;
     /// becoming trusted dials if the peer is currently discovered (and the
     /// dial rule elects us). Room connections to the same device are
     /// unaffected either way — trust does not govern rooms.
@@ -335,6 +338,7 @@ impl SyncManager {
             if state.devices_trusted(device_id) {
                 None
             } else {
+                self.docs.devices().remove_entries_of(device_id);
                 Some((state.connections.remove(&key), state.dialers.remove(&key)))
             }
         };

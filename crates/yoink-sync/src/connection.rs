@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use yoink_core::{ClipDoc, PROTOCOL_VERSION, Scope};
+use yoink_core::{ClipDoc, ClipEntry, PROTOCOL_VERSION, Scope, TooLarge};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Closing a wedged TCP connection can itself block (the close frame is just
@@ -282,10 +282,42 @@ impl SyncManager {
         }
         tokio::select! {
             () = hangup_signalled(&mut hangup) => {}
-            () = receive_entries(conn, &mut socket.stream) => {}
+            () = self.receive_entries(conn, &mut socket.stream) => {}
             () = send_entries(conn, &mut socket.sink) => {}
         }
         true
+    }
+
+    /// Takes the peer's entries in until the connection ends or the peer breaks the protocol.
+    async fn receive_entries(&self, conn: &Registered<'_>, stream: &mut PeerStream) {
+        while let Some(frame) = next_frame(conn, stream).await {
+            let Frame::Entry(entry) = frame else {
+                tracing::warn!(peer = %conn.peer.device_id, frame = frame.name(), "expected ENTRY; dropping connection");
+                return;
+            };
+            if let Err(err) = self.take_in(conn, entry) {
+                tracing::warn!(peer = %conn.peer.device_id, %err, "bad entry; dropping connection");
+                return;
+            }
+        }
+    }
+
+    /// Merges an entry of the peer into the history of the connection's scope.
+    ///
+    /// A peer passes on whatever the devices *it* trusts have added.
+    /// In the personal scope, an entry of a device that is not trusted here stays out, so it is
+    /// neither shown nor passed on, and takes no space from other entries.
+    fn take_in(&self, conn: &Registered<'_>, entry: ClipEntry) -> Result<(), TooLarge> {
+        // Held until the entry is in, so that `set_trusted` finds and removes it.
+        let state = self.state.lock();
+        let trusted = !conn.peer.scope.is_devices()
+            || entry.device_id == self.device.id
+            || state.devices_trusted(&entry.device_id);
+        if !trusted {
+            conn.doc.pass_over(entry.seq);
+            return Ok(());
+        }
+        conn.doc.merge(entry, conn.generation)
     }
 
     /// Emit `PeerConnected` for this connection iff it is still the registered
@@ -376,21 +408,6 @@ async fn await_accept(conn: &Registered<'_>, stream: &mut PeerStream) -> bool {
             false
         }
         None => false,
-    }
-}
-
-/// Takes the peer's entries into the history until the connection ends or the peer breaks
-/// the protocol.
-async fn receive_entries(conn: &Registered<'_>, stream: &mut PeerStream) {
-    while let Some(frame) = next_frame(conn, stream).await {
-        let Frame::Entry(entry) = frame else {
-            tracing::warn!(peer = %conn.peer.device_id, frame = frame.name(), "expected ENTRY; dropping connection");
-            return;
-        };
-        if let Err(err) = conn.doc.merge(entry, conn.generation) {
-            tracing::warn!(peer = %conn.peer.device_id, %err, "bad entry; dropping connection");
-            return;
-        }
     }
 }
 

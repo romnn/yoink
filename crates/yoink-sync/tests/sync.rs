@@ -491,6 +491,46 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
     .await;
 }
 
+/// A third device that trusts a blocked one passes its entries on, and they stay out until it is
+/// unblocked, and leave again when it is blocked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn entries_of_a_blocked_device_stay_out_when_another_passes_them_on() {
+    let trust = TrustSettings {
+        blocked: ["ccc".to_string()].into(),
+        ..TrustSettings::default()
+    };
+    let a = stack_with_trust("aaa", trust, &[])
+        .await
+        .expect("test stack");
+    let b = trusting_stack("bbb").await.expect("test stack");
+    let c = trusting_stack("ccc").await.expect("test stack");
+    connect_mutually(&a, &b);
+    connect_mutually(&b, &c);
+    connect_mutually(&a, &c);
+
+    c.doc.add_entry(&c.device, "from c".into()).unwrap();
+    wait_for("the entry to reach b", || has(&b.doc, "from c")).await;
+    // Entries reach a in the order b passes them on, so this one comes after the one of c.
+    b.doc.add_entry(&b.device, "from b".into()).unwrap();
+    wait_for("the next entry to reach a", || has(&a.doc, "from b")).await;
+    assert_eq!(texts(&a.doc), ["from b"]);
+
+    // What a adds is the newest entry on b too, which has one that a never kept.
+    a.doc.add_entry(&a.device, "from a".into()).unwrap();
+    wait_for("the entry of a to reach b", || has(&b.doc, "from a")).await;
+    assert_eq!(texts(&b.doc), ["from c", "from b", "from a"]);
+
+    a.manager.set_trusted("ccc", true);
+    wait_for("c to hand over what it had shared", || {
+        has(&a.doc, "from c")
+    })
+    .await;
+    assert_eq!(texts(&a.doc), ["from c", "from b", "from a"]);
+
+    a.manager.set_trusted("ccc", false);
+    assert_eq!(texts(&a.doc), ["from b", "from a"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unpair_hangs_up_and_both_sides_observe_disconnect() {
     let mut a = stack("aaa", &["bbb"]).await.expect("test stack");
@@ -1091,13 +1131,13 @@ async fn full_histories_cross_in_both_directions() {
     assert!(bytes(&a.doc) < MAX_HISTORY_BYTES + MAX_ENTRY_BYTES);
 }
 
-/// Three devices in a line, where the outer two never talk to each other and each filled
+/// Three paired devices in a line, where the outer two cannot reach each other and each filled
 /// its history before they met, end up with the same history through the middle one.
 #[tokio::test(flavor = "multi_thread")]
 async fn line_of_devices_converges_through_the_middle() {
-    let a = stack("aaa", &["bbb"]).await.expect("test stack");
+    let a = stack("aaa", &["bbb", "ccc"]).await.expect("test stack");
     let b = stack("bbb", &["aaa", "ccc"]).await.expect("test stack");
-    let c = stack("ccc", &["bbb"]).await.expect("test stack");
+    let c = stack("ccc", &["aaa", "bbb"]).await.expect("test stack");
     for i in 0..150 {
         a.doc.add_entry(&a.device, format!("a{i}")).unwrap();
         c.doc.add_entry(&c.device, format!("c{i}")).unwrap();
