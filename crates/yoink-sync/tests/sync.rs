@@ -4,9 +4,9 @@
 //! speaks the wire protocol directly where a misbehaving peer is needed.
 
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -16,13 +16,34 @@ use yoink_core::{
     PROTOCOL_VERSION, Scope,
 };
 use yoink_discovery::PeerInfo;
-use yoink_sync::{MAX_FRAME_BYTES, RoomSettings, SyncEvent, SyncManager, TrustSettings};
+use yoink_sync::{DeviceKey, MAX_FRAME_BYTES, RoomSettings, SyncEvent, SyncManager, TrustSettings};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_ACCEPT: u8 = 0x02;
 const TAG_ENTRY: u8 = 0x03;
+
+/// Most bytes of a frame that fit into one Noise message, and what encryption adds to it.
+const NOISE_CHUNK: usize = 65535 - NOISE_TAG;
+const NOISE_TAG: usize = 16;
+
+/// A key for each device the tests name, sorted so that the ids compare like the names,
+/// because the smaller id decides which side dials.
+static KEYS: LazyLock<BTreeMap<&str, DeviceKey>> = LazyLock::new(|| {
+    let names = ["aaa", "bbb", "ccc", "zzz"];
+    let mut keys: Vec<DeviceKey> = names
+        .iter()
+        .filter_map(|_| DeviceKey::generate().ok())
+        .collect();
+    keys.sort_by_key(DeviceKey::device_id);
+    names.into_iter().zip(keys).collect()
+});
+
+/// The device id of the device the tests call `name`.
+fn id(name: &str) -> String {
+    KEYS.get(name).map(DeviceKey::device_id).unwrap_or_default()
+}
 
 struct Stack {
     docs: Arc<DocSet>,
@@ -39,33 +60,33 @@ struct Stack {
 /// Spin up a full loopback stack. Fallible (the ephemeral-port bind can fail
 /// if the host is exhausted) so the calling test panics in test context — see
 /// the crate-wide convention of keeping `unwrap`/`expect` out of test helpers.
-async fn stack(id: &str, allowed: &[&str]) -> Result<Stack, std::io::Error> {
-    stack_with_rooms(id, allowed, &[]).await
+async fn stack(name: &str, allowed: &[&str]) -> Result<Stack, std::io::Error> {
+    stack_with_rooms(name, allowed, &[]).await
 }
 
 /// Allowlist-based stack: runs in the strict pairing model so `allowed` gates
 /// connections exactly as the mutual-allow tests expect.
 async fn stack_with_rooms(
-    id: &str,
+    name: &str,
     allowed: &[&str],
     rooms: &[&str],
 ) -> Result<Stack, std::io::Error> {
     let trust = TrustSettings {
         require_pairing: true,
-        allowed: allowed.iter().map(ToString::to_string).collect(),
+        allowed: allowed.iter().map(|name| id(name)).collect(),
         blocked: HashSet::new(),
     };
-    stack_with_trust(id, trust, rooms).await
+    stack_with_trust(name, trust, rooms).await
 }
 
 /// A stack in the default trust model: every discovered device is trusted
 /// unless explicitly blocked, so peers connect without any pairing.
-async fn trusting_stack(id: &str) -> Result<Stack, std::io::Error> {
-    stack_with_trust(id, TrustSettings::default(), &[]).await
+async fn trusting_stack(name: &str) -> Result<Stack, std::io::Error> {
+    stack_with_trust(name, TrustSettings::default(), &[]).await
 }
 
 async fn stack_with_trust(
-    id: &str,
+    name: &str,
     trust: TrustSettings,
     rooms: &[&str],
 ) -> Result<Stack, std::io::Error> {
@@ -73,20 +94,24 @@ async fn stack_with_trust(
         joined: rooms.iter().map(ToString::to_string).collect(),
         announce: true,
     };
-    stack_with(id, trust, &rooms).await
+    stack_with(name, trust, &rooms).await
 }
 
 async fn stack_with(
-    id: &str,
+    name: &str,
     trust: TrustSettings,
     rooms: &RoomSettings,
 ) -> Result<Stack, std::io::Error> {
+    let key = KEYS
+        .get(name)
+        .cloned()
+        .ok_or_else(|| std::io::Error::other("the test names a device without a key"))?;
     let docs = Arc::new(DocSet::new());
     let device = DeviceInfo {
-        id: id.to_string(),
-        name: format!("device-{id}"),
+        id: id(name),
+        name: format!("device-{name}"),
     };
-    let (manager, events) = SyncManager::new(docs.clone(), device.clone(), trust, rooms);
+    let (manager, events) = SyncManager::new(docs.clone(), key, device.name.clone(), trust, rooms);
 
     let app = axum::Router::new()
         .route("/sync", axum::routing::any(sync_route))
@@ -125,17 +150,17 @@ fn peer_info(stack: &Stack) -> PeerInfo {
     }
 }
 
-fn connected_event(device_id: &str, device_name: &str, scope: Scope) -> SyncEvent {
+fn connected_event(name: &str, device_name: &str, scope: Scope) -> SyncEvent {
     SyncEvent::PeerConnected {
-        device_id: device_id.into(),
+        device_id: id(name),
         device_name: device_name.into(),
         scope,
     }
 }
 
-fn disconnected_event(device_id: &str, scope: Scope) -> SyncEvent {
+fn disconnected_event(name: &str, scope: Scope) -> SyncEvent {
     SyncEvent::PeerDisconnected {
-        device_id: device_id.into(),
+        device_id: id(name),
         scope,
     }
 }
@@ -203,21 +228,62 @@ fn connect_mutually(a: &Stack, b: &Stack) {
     b.manager.peer_discovered(peer_info(a));
 }
 
-type RawClient =
+type RawSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// A client that speaks the wire protocol by hand, past the handshake.
+struct RawClient {
+    socket: RawSocket,
+    cipher: snow::TransportState,
+}
 
 /// Connect to a stack's `/sync` endpoint as a bare websocket client that takes messages of
 /// any size. `None` if the dial fails, so the calling test fails in test context.
-async fn raw_connect(addr: SocketAddr) -> Option<RawClient> {
+async fn raw_socket(addr: SocketAddr) -> Option<RawSocket> {
     let config = WebSocketConfig::default()
         .max_message_size(None)
         .max_frame_size(None);
     let url = format!("ws://{addr}/sync");
-    let (stream, _response) =
+    let (socket, _response) =
         tokio_tungstenite::connect_async_with_config(url, Some(config), false)
             .await
             .ok()?;
-    Some(stream)
+    Some(socket)
+}
+
+/// Connect as the device the tests call `name` and prove it with its key. `None` if the
+/// handshake fails.
+async fn raw_connect(addr: SocketAddr, name: &str) -> Option<RawClient> {
+    raw_connect_as_version(addr, name, PROTOCOL_VERSION).await
+}
+
+/// [`raw_connect`] with a handshake that is about `version`, whatever the messages say.
+async fn raw_connect_as_version(addr: SocketAddr, name: &str, version: u8) -> Option<RawClient> {
+    let mut socket = raw_socket(addr).await?;
+    let prologue = [b"yoink".as_slice(), &[version]].concat();
+    let mut noise = snow::Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().ok()?)
+        .prologue(&prologue)
+        .ok()?
+        .local_private_key(KEYS.get(name)?.as_bytes())
+        .ok()?
+        .build_initiator()
+        .ok()?;
+    let mut buffer = [0; 128];
+    while !noise.is_handshake_finished() {
+        if noise.is_my_turn() {
+            let len = noise.write_message(&[], &mut buffer).ok()?;
+            let message = [&[PROTOCOL_VERSION], buffer.get(..len)?].concat();
+            socket.send(WsMessage::Binary(message.into())).await.ok()?;
+        } else {
+            let message = socket_recv(&mut socket).await?;
+            let noise_message = message.strip_prefix(&[PROTOCOL_VERSION])?;
+            noise.read_message(noise_message, &mut []).ok()?;
+        }
+    }
+    Some(RawClient {
+        socket,
+        cipher: noise.into_transport_mode().ok()?,
+    })
 }
 
 fn tagged(tag: u8, payload: &[u8]) -> Vec<u8> {
@@ -226,15 +292,9 @@ fn tagged(tag: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn hello_frame(device_id: &str, device_name: &str, scope: &str) -> Vec<u8> {
-    hello_frame_with_proto(device_id, device_name, scope, PROTOCOL_VERSION)
-}
-
-fn hello_frame_with_proto(device_id: &str, device_name: &str, scope: &str, proto: u32) -> Vec<u8> {
+fn hello_frame(device_name: &str, scope: &str) -> Vec<u8> {
     let json = serde_json::json!({
-        "device_id": device_id,
         "device_name": device_name,
-        "proto": proto,
         "scope": scope,
     });
     // Serializing a `serde_json::Value` cannot fail; the default mirrors the
@@ -243,18 +303,27 @@ fn hello_frame_with_proto(device_id: &str, device_name: &str, scope: &str, proto
 }
 
 async fn raw_send(client: &mut RawClient, frame: Vec<u8>) {
+    // Every Noise message but the last is full, and the last one never is.
+    let mut sealed = Vec::new();
+    let empty_end = frame.len().is_multiple_of(NOISE_CHUNK).then_some(&[][..]);
+    for chunk in frame.chunks(NOISE_CHUNK).chain(empty_end) {
+        let mut message = vec![0; chunk.len() + NOISE_TAG];
+        if client.cipher.write_message(chunk, &mut message).is_ok() {
+            sealed.extend(message);
+        }
+    }
     // A send failure means the connection is gone; the test surfaces it in
     // test context via the next `raw_recv` returning `None`, so swallowing the
     // error here keeps the helper from panicking outside a test function.
-    let _ = client.send(WsMessage::Binary(frame.into())).await;
+    let _ = client.socket.send(WsMessage::Binary(sealed.into())).await;
 }
 
-/// Next binary frame, skipping control traffic; `None` once the server closed
+/// Next binary message, skipping control traffic; `None` once the server closed
 /// or nothing arrives within [`TIMEOUT`] (the calling test then fails in test
 /// context rather than this helper panicking).
-async fn raw_recv(client: &mut RawClient) -> Option<Vec<u8>> {
+async fn socket_recv(socket: &mut RawSocket) -> Option<Vec<u8>> {
     loop {
-        let message = tokio::time::timeout(TIMEOUT, client.next()).await.ok()??;
+        let message = tokio::time::timeout(TIMEOUT, socket.next()).await.ok()??;
         match message {
             Ok(WsMessage::Binary(payload)) => return Some(payload.to_vec()),
             Ok(WsMessage::Close(_)) | Err(_) => return None,
@@ -263,17 +332,28 @@ async fn raw_recv(client: &mut RawClient) -> Option<Vec<u8>> {
     }
 }
 
-/// Drive a raw client through the handshake in `scope`: send our HELLO, read
+/// Next frame, decrypted; `None` as for [`socket_recv`].
+async fn raw_recv(client: &mut RawClient) -> Option<Vec<u8>> {
+    let sealed = socket_recv(&mut client.socket).await?;
+    raw_open(client, &sealed)
+}
+
+fn raw_open(client: &mut RawClient, sealed: &[u8]) -> Option<Vec<u8>> {
+    let mut frame = Vec::new();
+    for message in sealed.chunks(NOISE_CHUNK + NOISE_TAG) {
+        let mut chunk = vec![0; message.len()];
+        let len = client.cipher.read_message(message, &mut chunk).ok()?;
+        frame.extend_from_slice(chunk.get(..len)?);
+    }
+    Some(frame)
+}
+
+/// Drive a raw client through the HELLO exchange in `scope`: send our HELLO, read
 /// the server's HELLO and ACCEPT, and accept the server in turn.
-/// `None` if the server deviates from the handshake, so the calling test fails
+/// `None` if the server deviates from the protocol, so the calling test fails
 /// in test context rather than this helper panicking.
-async fn raw_handshake(
-    client: &mut RawClient,
-    device_id: &str,
-    device_name: &str,
-    scope: &str,
-) -> Option<()> {
-    raw_send(client, hello_frame(device_id, device_name, scope)).await;
+async fn raw_handshake(client: &mut RawClient, device_name: &str, scope: &str) -> Option<()> {
+    raw_send(client, hello_frame(device_name, scope)).await;
     let hello = raw_recv(client).await?;
     let (&hello_tag, _) = hello.split_first()?;
     if hello_tag != TAG_HELLO {
@@ -286,11 +366,11 @@ async fn raw_handshake(
     Some(())
 }
 
-/// An entry as the device `device_id` would have created it at place `seq`.
-fn peer_entry(device_id: &str, seq: u64, text: impl Into<String>) -> ClipEntry {
+/// An entry as the device the tests call `name` would have created it at place `seq`.
+fn peer_entry(name: &str, seq: u64, text: impl Into<String>) -> ClipEntry {
     let device = DeviceInfo {
-        id: device_id.into(),
-        name: format!("device-{device_id}"),
+        id: id(name),
+        name: format!("device-{name}"),
     };
     // Built by hand so that tests can also make entries no device would create.
     ClipEntry {
@@ -321,7 +401,7 @@ async fn raw_recv_entry(client: &mut RawClient) -> Option<ClipEntry> {
 /// Whether the server closes the connection within [`TIMEOUT`], whatever it sends first.
 async fn raw_closed(client: &mut RawClient) -> bool {
     let closed = async {
-        while let Some(Ok(message)) = client.next().await {
+        while let Some(Ok(message)) = client.socket.next().await {
             if matches!(message, WsMessage::Close(_)) {
                 return;
             }
@@ -380,8 +460,8 @@ async fn mutual_allow_connects_once_and_syncs_both_ways() {
     // The dial rule (only "aaa" dials) must leave exactly one connection on
     // each side even though both discovered each other.
     wait_for("exactly one connection per side", || {
-        a.manager.connected(&Scope::Devices) == HashSet::from(["bbb".to_string()])
-            && b.manager.connected(&Scope::Devices) == HashSet::from(["aaa".to_string()])
+        a.manager.connected(&Scope::Devices) == HashSet::from([id("bbb")])
+            && b.manager.connected(&Scope::Devices) == HashSet::from([id("aaa")])
     })
     .await;
 
@@ -431,6 +511,81 @@ async fn one_sided_allow_is_refused() {
     }
 }
 
+/// mDNS shows a paired device's id to the whole network, so claiming it must not be enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn claiming_the_id_of_a_paired_device_is_refused() {
+    let mut a = stack("aaa", &["bbb"]).await.expect("test stack");
+    a.doc.add_entry(&a.device, "secret".into()).unwrap();
+
+    // The impostor has a key of its own, and names the paired device in its HELLO.
+    let mut impostor = raw_connect(a.addr, "zzz").await.expect("handshake");
+    let hello = serde_json::json!({
+        "device_id": id("bbb"),
+        "device_name": "device-bbb",
+        "scope": "devices",
+    });
+    raw_send(
+        &mut impostor,
+        tagged(TAG_HELLO, hello.to_string().as_bytes()),
+    )
+    .await;
+    let reply = raw_recv(&mut impostor).await.expect("server HELLO");
+    assert_eq!(reply[0], TAG_HELLO);
+    assert!(
+        raw_recv(&mut impostor).await.is_none(),
+        "the connection must close without ACCEPT or entries"
+    );
+    if let Ok(event) = a.events.try_recv() {
+        panic!("an impostor must not be reported as connected: {event:?}");
+    }
+}
+
+/// An impostor can also announce the id of another device and wait to be dialed. It gets nothing,
+/// even where it could sync under its own id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_is_for_the_announced_device_alone() {
+    for a in [
+        stack("aaa", &["bbb"]).await.expect("test stack"),
+        trusting_stack("aaa").await.expect("test stack"),
+    ] {
+        let impostor = trusting_stack("zzz").await.expect("test stack");
+        a.doc.add_entry(&a.device, "secret".into()).unwrap();
+
+        a.manager.peer_discovered(PeerInfo {
+            device_id: id("bbb"),
+            ..peer_info(&impostor)
+        });
+        // Ample time for several attempts.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        assert!(a.manager.connected(&Scope::Devices).is_empty());
+        assert_eq!(texts(&impostor.doc), [] as [&str; 0]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn entries_cross_the_network_encrypted() {
+    let a = stack("aaa", &["zzz"]).await.expect("test stack");
+    let mut client = raw_connect(a.addr, "zzz").await.expect("handshake");
+    raw_handshake(&mut client, "raw", "devices")
+        .await
+        .expect("HELLO exchange");
+
+    let text = "plain to see";
+    let contains = |bytes: &[u8]| {
+        bytes
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    };
+    a.doc.add_entry(&a.device, text.into()).unwrap();
+    let sealed = socket_recv(&mut client.socket).await.expect("ENTRY frame");
+    assert!(!contains(&sealed));
+
+    // The same bytes do hold the entry once decrypted.
+    let frame = raw_open(&mut client, &sealed).expect("a frame of this connection");
+    assert!(contains(&frame));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn default_trust_model_connects_without_pairing() {
     // Neither side explicitly lists the other; under the default trust model
@@ -461,7 +616,7 @@ async fn default_trust_model_connects_without_pairing() {
 async fn default_trust_model_block_refuses_then_unblock_reconnects() {
     let mut a = trusting_stack("aaa").await.expect("test stack");
     let trust = TrustSettings {
-        blocked: ["aaa".to_string()].into(),
+        blocked: [id("aaa")].into(),
         ..TrustSettings::default()
     };
     let mut b = stack_with_trust("bbb", trust, &[])
@@ -472,8 +627,8 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
     a.doc.add_entry(&a.device, "blocked secret".into()).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    assert!(!b.manager.is_trusted("aaa"));
-    assert_eq!(b.manager.blocked(), HashSet::from(["aaa".to_string()]));
+    assert!(!b.manager.is_trusted(&id("aaa")));
+    assert_eq!(b.manager.blocked(), HashSet::from([id("aaa")]));
     assert!(b.manager.connected(&Scope::Devices).is_empty());
     assert!(
         b.doc.entries().is_empty(),
@@ -486,8 +641,8 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
         );
     }
 
-    b.manager.set_trusted("aaa", true);
-    assert!(b.manager.is_trusted("aaa"));
+    b.manager.set_trusted(&id("aaa"), true);
+    assert!(b.manager.is_trusted(&id("aaa")));
     assert!(b.manager.blocked().is_empty());
     expect_event(
         &mut a.events,
@@ -507,7 +662,7 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
 #[tokio::test(flavor = "multi_thread")]
 async fn entries_of_a_blocked_device_stay_out_when_another_passes_them_on() {
     let trust = TrustSettings {
-        blocked: ["ccc".to_string()].into(),
+        blocked: [id("ccc")].into(),
         ..TrustSettings::default()
     };
     let a = stack_with_trust("aaa", trust, &[])
@@ -531,14 +686,14 @@ async fn entries_of_a_blocked_device_stay_out_when_another_passes_them_on() {
     wait_for("the entry of a to reach b", || has(&b.doc, "from a")).await;
     assert_eq!(texts(&b.doc), ["from c", "from b", "from a"]);
 
-    a.manager.set_trusted("ccc", true);
+    a.manager.set_trusted(&id("ccc"), true);
     wait_for("c to hand over what it had shared", || {
         has(&a.doc, "from c")
     })
     .await;
     assert_eq!(texts(&a.doc), ["from c", "from b", "from a"]);
 
-    a.manager.set_trusted("ccc", false);
+    a.manager.set_trusted(&id("ccc"), false);
     assert_eq!(texts(&a.doc), ["from b", "from a"]);
 }
 
@@ -560,7 +715,7 @@ async fn unpair_hangs_up_and_both_sides_observe_disconnect() {
     .await;
 
     // B unpairs A; A only finds out through the socket closing.
-    b.manager.set_trusted("aaa", false);
+    b.manager.set_trusted(&id("aaa"), false);
 
     expect_event(&mut b.events, disconnected_event("aaa", Scope::Devices)).await;
     expect_event(&mut a.events, disconnected_event("bbb", Scope::Devices)).await;
@@ -569,7 +724,7 @@ async fn unpair_hangs_up_and_both_sides_observe_disconnect() {
             && b.manager.connected(&Scope::Devices).is_empty()
     })
     .await;
-    assert!(!b.manager.is_trusted("aaa"));
+    assert!(!b.manager.is_trusted(&id("aaa")));
     assert!(b.manager.allowed().is_empty());
 }
 
@@ -585,12 +740,12 @@ async fn dialer_reconnects_after_peer_returns() {
     )
     .await;
 
-    b.manager.set_trusted("aaa", false);
+    b.manager.set_trusted(&id("aaa"), false);
     expect_event(&mut a.events, disconnected_event("bbb", Scope::Devices)).await;
 
     // Once B pairs A again, A's backoff dialer must re-establish the
     // connection without any new discovery event.
-    b.manager.set_trusted("aaa", true);
+    b.manager.set_trusted(&id("aaa"), true);
     expect_event(
         &mut a.events,
         connected_event("bbb", "device-bbb", Scope::Devices),
@@ -611,8 +766,10 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
 
     // First connection for "zzz" completes handshake + initial sync.
-    let mut client1 = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut client1, "zzz", "raw-1", "devices")
+    let mut client1 = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut client1, "raw-1", "devices")
         .await
         .expect("handshake");
     expect_event(
@@ -623,8 +780,10 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
 
     // Second connection for the same device id must take over: the old
     // socket is hung up and the new one syncs.
-    let mut client2 = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut client2, "zzz", "raw-2", "devices")
+    let mut client2 = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut client2, "raw-2", "devices")
         .await
         .expect("handshake");
 
@@ -634,7 +793,7 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
     );
     assert_eq!(
         a.manager.connected(&Scope::Devices),
-        HashSet::from(["zzz".to_string()]),
+        HashSet::from([id("zzz")]),
         "takeover must never leave the peer unregistered"
     );
 
@@ -699,11 +858,11 @@ async fn keepalive_pings_keep_an_idle_connection_alive() {
 
     assert_eq!(
         a.manager.connected(&Scope::Devices),
-        HashSet::from(["bbb".to_string()])
+        HashSet::from([id("bbb")])
     );
     assert_eq!(
         b.manager.connected(&Scope::Devices),
-        HashSet::from(["aaa".to_string()])
+        HashSet::from([id("aaa")])
     );
     if let Ok(event) = a.events.try_recv() {
         panic!("idle but healthy connection must not flap: {event:?}");
@@ -725,8 +884,10 @@ async fn silent_peer_is_hung_up_after_idle_timeout() {
     a.manager
         .set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
 
-    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut client, "zzz", "raw-silent", "devices")
+    let mut client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut client, "raw-silent", "devices")
         .await
         .expect("handshake");
     expect_event(
@@ -755,8 +916,10 @@ async fn silent_peer_is_hung_up_while_entries_wait_for_it() {
     a.manager
         .set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
 
-    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut client, "zzz", "raw-asleep", "devices")
+    let mut client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut client, "raw-asleep", "devices")
         .await
         .expect("handshake");
     expect_event(
@@ -798,10 +961,7 @@ async fn room_syncs_between_strangers_without_touching_devices() {
         connected_event("aaa", "device-aaa", room.clone()),
     )
     .await;
-    assert_eq!(
-        a.manager.connected(&room),
-        HashSet::from(["bbb".to_string()])
-    );
+    assert_eq!(a.manager.connected(&room), HashSet::from([id("bbb")]));
 
     let a_room = a.docs.get(&room).expect("join created the room doc");
     let b_room = b.docs.get(&room).expect("join created the room doc");
@@ -876,10 +1036,7 @@ async fn devices_that_dial_each_other_keep_one_connection() {
     // Ample time for several rounds of closing and dialing again.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     for (stack, peer) in [(&mut a, "zzz"), (&mut z, "aaa")] {
-        assert_eq!(
-            stack.manager.connected(&room),
-            HashSet::from([peer.to_string()])
-        );
+        assert_eq!(stack.manager.connected(&room), HashSet::from([id(peer)]));
         while let Ok(event) = stack.events.try_recv() {
             assert!(
                 !matches!(event, SyncEvent::PeerDisconnected { ref scope, .. } if *scope == room),
@@ -919,8 +1076,10 @@ async fn unjoined_room_hello_is_refused_even_for_allowed_device() {
     // "zzz" is on the devices allowlist, which must NOT grant room access.
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
 
-    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_send(&mut client, hello_frame("zzz", "raw-room", "room:attic")).await;
+    let mut client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_send(&mut client, hello_frame("raw-room", "room:attic")).await;
     // The server sends its HELLO before validating ours, then closes without
     // accepting.
     let hello = raw_recv(&mut client).await.expect("server HELLO");
@@ -1019,12 +1178,9 @@ async fn devices_and_room_connections_coexist_without_cross_bleed() {
     .await;
     assert_eq!(
         a.manager.connected(&Scope::Devices),
-        HashSet::from(["bbb".to_string()])
+        HashSet::from([id("bbb")])
     );
-    assert_eq!(
-        a.manager.connected(&room),
-        HashSet::from(["bbb".to_string()])
-    );
+    assert_eq!(a.manager.connected(&room), HashSet::from([id("bbb")]));
 
     let a_room = a.docs.get(&room).unwrap();
     let b_room = b.docs.get(&room).unwrap();
@@ -1063,8 +1219,10 @@ async fn takeover_is_keyed_per_device_and_scope() {
     let a_room = a.docs.get(&room).unwrap();
 
     // Devices-scope connection for "zzz".
-    let mut devices_client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut devices_client, "zzz", "raw-devices", "devices")
+    let mut devices_client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut devices_client, "raw-devices", "devices")
         .await
         .expect("handshake");
     expect_event(
@@ -1075,8 +1233,10 @@ async fn takeover_is_keyed_per_device_and_scope() {
 
     // A room-scope connection for the same device id must coexist with the
     // devices one, not displace it.
-    let mut room_client1 = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut room_client1, "zzz", "raw-room-1", "room:attic")
+    let mut room_client1 = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut room_client1, "raw-room-1", "room:attic")
         .await
         .expect("handshake");
     expect_event(
@@ -1086,17 +1246,16 @@ async fn takeover_is_keyed_per_device_and_scope() {
     .await;
     assert_eq!(
         a.manager.connected(&Scope::Devices),
-        HashSet::from(["zzz".to_string()])
+        HashSet::from([id("zzz")])
     );
-    assert_eq!(
-        a.manager.connected(&room),
-        HashSet::from(["zzz".to_string()])
-    );
+    assert_eq!(a.manager.connected(&room), HashSet::from([id("zzz")]));
 
     // A second room connection for the same device takes over the room
     // connection only.
-    let mut room_client2 = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut room_client2, "zzz", "raw-room-2", "room:attic")
+    let mut room_client2 = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut room_client2, "raw-room-2", "room:attic")
         .await
         .expect("handshake");
     assert!(
@@ -1120,12 +1279,9 @@ async fn takeover_is_keyed_per_device_and_scope() {
 
     assert_eq!(
         a.manager.connected(&Scope::Devices),
-        HashSet::from(["zzz".to_string()])
+        HashSet::from([id("zzz")])
     );
-    assert_eq!(
-        a.manager.connected(&room),
-        HashSet::from(["zzz".to_string()])
-    );
+    assert_eq!(a.manager.connected(&room), HashSet::from([id("zzz")]));
     while let Ok(event) = a.events.try_recv() {
         assert!(
             !matches!(event, SyncEvent::PeerDisconnected { .. }),
@@ -1170,8 +1326,8 @@ async fn joining_after_discovery_dials_known_peers() {
     )
     .await;
     wait_for("exactly one room connection per side", || {
-        a.manager.connected(&room) == HashSet::from(["bbb".to_string()])
-            && b.manager.connected(&room) == HashSet::from(["aaa".to_string()])
+        a.manager.connected(&room) == HashSet::from([id("bbb")])
+            && b.manager.connected(&room) == HashSet::from([id("aaa")])
     })
     .await;
 }
@@ -1254,7 +1410,7 @@ async fn line_of_devices_converges_through_the_middle() {
     .await;
     assert!(has(&a.doc, "c149") && has(&c.doc, "a149"));
     assert!(
-        a.manager.connected(&Scope::Devices) == HashSet::from(["bbb".to_string()]),
+        a.manager.connected(&Scope::Devices) == HashSet::from([id("bbb")]),
         "a only ever talks to b"
     );
 
@@ -1270,8 +1426,10 @@ async fn line_of_devices_converges_through_the_middle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_cannot_grow_the_history_past_its_bounds() {
     let a = trusting_stack("aaa").await.expect("test stack");
-    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut client, "zzz", "raw", "devices")
+    let mut client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut client, "raw", "devices")
         .await
         .expect("handshake");
 
@@ -1296,6 +1454,43 @@ async fn peer_cannot_grow_the_history_past_its_bounds() {
     assert!(bytes(&a.doc) < MAX_HISTORY_BYTES + MAX_ENTRY_BYTES);
 }
 
+/// What no device sends once it is connected, each with a description.
+fn bad_frames() -> Vec<(&'static str, Vec<u8>)> {
+    let too_large = {
+        let mut entry = grown_to_the_limit(peer_entry("zzz", 9, "too large"));
+        entry.text.push('x');
+        entry
+    };
+    let too_large_elsewhere = {
+        let mut entry = peer_entry("zzz", 9, "too large");
+        entry.device_name = "x".repeat(MAX_ENTRY_BYTES);
+        entry
+    };
+    vec![
+        ("unknown tag", vec![0x7f, 1, 2]),
+        ("empty frame", Vec::new()),
+        ("second HELLO", hello_frame("raw", "devices")),
+        ("ACCEPT with a payload", vec![TAG_ACCEPT, 0]),
+        (
+            "ENTRY that is no JSON",
+            tagged(TAG_ENTRY, b"\xff\xfe not json"),
+        ),
+        (
+            "ENTRY with a field missing",
+            tagged(TAG_ENTRY, br#"{"seq":1,"id":"x","text":"t"}"#),
+        ),
+        ("ENTRY over the size limit", entry_frame(&too_large)),
+        (
+            "ENTRY over the size limit in another field",
+            entry_frame(&too_large_elsewhere),
+        ),
+        (
+            "frame over the frame limit",
+            vec![TAG_ENTRY; MAX_FRAME_BYTES + 1],
+        ),
+    ]
+}
+
 /// Frames no device sends end the connection they came on and change nothing: the history
 /// stays as it was, and a connection to another device keeps working.
 #[tokio::test(flavor = "multi_thread")]
@@ -1316,42 +1511,11 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
     a.doc.add_entry(&a.device, "kept".into()).unwrap();
     wait_for("the first copy to reach b", || has(&b.doc, "kept")).await;
 
-    let too_large = {
-        let mut entry = grown_to_the_limit(peer_entry("zzz", 9, "too large"));
-        entry.text.push('x');
-        entry
-    };
-    let too_large_elsewhere = {
-        let mut entry = peer_entry("zzz", 9, "too large");
-        entry.device_name = "x".repeat(MAX_ENTRY_BYTES);
-        entry
-    };
-    let bad_frames = [
-        ("unknown tag", vec![0x7f, 1, 2]),
-        ("empty frame", Vec::new()),
-        ("second HELLO", hello_frame("zzz", "raw", "devices")),
-        ("ACCEPT with a payload", vec![TAG_ACCEPT, 0]),
-        (
-            "ENTRY that is no JSON",
-            tagged(TAG_ENTRY, b"\xff\xfe not json"),
-        ),
-        (
-            "ENTRY with a field missing",
-            tagged(TAG_ENTRY, br#"{"seq":1,"id":"x","text":"t"}"#),
-        ),
-        ("ENTRY over the size limit", entry_frame(&too_large)),
-        (
-            "ENTRY over the size limit in another field",
-            entry_frame(&too_large_elsewhere),
-        ),
-        (
-            "frame over the frame limit",
-            vec![TAG_ENTRY; MAX_FRAME_BYTES + 1],
-        ),
-    ];
-    for (what, frame) in bad_frames {
-        let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-        raw_handshake(&mut client, "zzz", "raw", "devices")
+    for (what, frame) in bad_frames() {
+        let mut client = raw_connect(a.addr, "zzz")
+            .await
+            .expect("connect to test stack");
+        raw_handshake(&mut client, "raw", "devices")
             .await
             .expect("handshake");
         raw_send(&mut client, frame).await;
@@ -1362,8 +1526,10 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
     }
 
     // An entry before the peer was accepted in turn.
-    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_send(&mut client, hello_frame("zzz", "raw", "devices")).await;
+    let mut client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_send(&mut client, hello_frame("raw", "devices")).await;
     raw_send(&mut client, entry_frame(&peer_entry("zzz", 9, "early"))).await;
     assert!(
         raw_closed(&mut client).await,
@@ -1371,8 +1537,10 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
     );
 
     // Entries far ahead of any history are taken without complaint, but not kept.
-    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut client, "zzz", "raw", "devices")
+    let mut client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut client, "raw", "devices")
         .await
         .expect("handshake");
     for i in 0..MAX_HISTORY {
@@ -1415,8 +1583,10 @@ async fn small_copy_is_handed_over_alone() {
         let text = format!("{i}:{}", "x".repeat(900 * 1024));
         a.doc.add_entry(&a.device, text).unwrap();
     }
-    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_handshake(&mut client, "zzz", "raw", "devices")
+    let mut client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_handshake(&mut client, "raw", "devices")
         .await
         .expect("handshake");
     for expected in a.doc.entries() {
@@ -1435,26 +1605,25 @@ async fn small_copy_is_handed_over_alone() {
     assert!(more.is_err(), "nothing else may follow: {more:?}");
 }
 
-/// A device that speaks another protocol version is refused before anything is exchanged.
+/// A device that speaks another protocol version is refused before it learns anything but
+/// that this one is there. Up to version 3, a connection started with a HELLO in the clear.
 #[tokio::test(flavor = "multi_thread")]
 async fn other_protocol_versions_are_refused() {
     let mut a = trusting_stack("aaa").await.expect("test stack");
     a.doc.add_entry(&a.device, "not for them".into()).unwrap();
 
-    for proto in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
-        let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-        raw_send(
-            &mut client,
-            hello_frame_with_proto("zzz", "raw", "devices", proto),
-        )
-        .await;
-        let hello = raw_recv(&mut client).await.expect("server HELLO");
-        assert_eq!(hello[0], TAG_HELLO);
-        assert!(
-            raw_recv(&mut client).await.is_none(),
-            "version {proto} must be closed without ACCEPT or entries"
-        );
+    let next = [&[PROTOCOL_VERSION + 1][..], &[0; 32]].concat();
+    for first_message in [hello_frame("old", "devices"), next] {
+        let mut socket = raw_socket(a.addr).await.expect("connect to test stack");
+        socket
+            .send(WsMessage::Binary(first_message.into()))
+            .await
+            .unwrap();
+        assert_eq!(socket_recv(&mut socket).await, None);
     }
+    // Somebody on the way made the messages of another version look like this one's.
+    let client = raw_connect_as_version(a.addr, "zzz", PROTOCOL_VERSION + 1).await;
+    assert!(client.is_none());
     if let Ok(event) = a.events.try_recv() {
         panic!("no events may be emitted for a refused version: {event:?}");
     }
@@ -1465,8 +1634,10 @@ async fn other_protocol_versions_are_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_that_never_accepts_is_hung_up() {
     let mut a = trusting_stack("aaa").await.expect("test stack");
-    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    raw_send(&mut client, hello_frame("zzz", "raw", "devices")).await;
+    let mut client = raw_connect(a.addr, "zzz")
+        .await
+        .expect("connect to test stack");
+    raw_send(&mut client, hello_frame("raw", "devices")).await;
 
     assert!(raw_closed(&mut client).await);
     assert!(a.manager.connected(&Scope::Devices).is_empty());

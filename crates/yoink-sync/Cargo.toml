@@ -15,10 +15,13 @@ yoink-core = { workspace = true }
 yoink-discovery = { workspace = true }
 
 axum = { workspace = true }
+curve25519-dalek = { workspace = true }
 futures-util = { workspace = true }
+getrandom = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+snow = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }

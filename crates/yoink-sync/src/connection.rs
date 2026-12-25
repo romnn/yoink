@@ -3,27 +3,21 @@
 //! silent past the keepalive deadline, or the manager hangs up.
 
 use crate::frames::{self, Frame, Hello};
-use crate::socket::{Incoming, PeerSink, PeerSocket, PeerStream};
+use crate::secure::{SecureSink, SecureSocket, SecureStream};
+use crate::socket::{Incoming, PeerSocket};
 use crate::{ConnKey, ConnectionHandle, Keepalive, SyncEvent, SyncManager};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use yoink_core::{ClipDoc, ClipEntry, PROTOCOL_VERSION, Scope, TooLarge};
+use yoink_core::{ClipDoc, ClipEntry, Scope, TooLarge};
 
-const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a peer has to prove who it is and send its HELLO, and then to accept ours.
+const INTRODUCTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Closing a wedged TCP connection can itself block (the close frame is just
 /// another write), so teardown gives up on politeness after this long and
 /// lets the socket drop.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// The HELLO exchange did not complete. `close` is false only when our own
-/// send already failed (the socket is dead), so attempting a polite close
-/// would just stall against a broken socket.
-struct HandshakeFailed {
-    close: bool,
-}
-
 /// How a connection ended, from the dialer's perspective.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionOutcome {
@@ -36,109 +30,133 @@ pub(crate) enum ConnectionOutcome {
     Failed,
 }
 
+/// Who is on the other end of a connection and what they want to sync.
+struct Peer {
+    /// Proven by the handshake.
+    device_id: String,
+    /// Only a label: whatever the peer calls itself.
+    device_name: String,
+    scope: Scope,
+}
+
+/// What a dial loop set out to reach.
+pub(crate) struct Dialed {
+    pub(crate) peer_id: String,
+    pub(crate) scope: Scope,
+    /// The generation of the dial loop, so registration knows not to cancel it as redundant.
+    pub(crate) dialer: u64,
+}
+
+/// A peer that has proven who it is, on the socket it did so.
+struct Introduced {
+    socket: SecureSocket,
+    peer: Peer,
+}
+
 /// Identity and resources of a validated, registered connection, bundled for
 /// the frame loop.
 struct Registered<'a> {
-    peer: &'a Hello,
+    peer: &'a Peer,
     doc: &'a ClipDoc,
     generation: u64,
     keepalive: Keepalive,
 }
 
 impl SyncManager {
-    /// Exchange HELLOs and return the peer's. The dialing side leads with its
-    /// HELLO so the accepting side learns the requested scope; the accepting
-    /// side answers by echoing the scope back. Either way our HELLO goes out
-    /// before the peer's is validated: HELLO carries no document data, and a
-    /// refused dialer relies on seeing HELLO-then-close (rather than silence)
-    /// from us.
+    /// Exchange HELLOs and return the peer's, or `None` if that fails.
     ///
-    /// `dialed_scope` is `Some` for a dialed socket (the scope it set out to
-    /// sync) and `None` for an inbound one, whose scope comes from the peer's
-    /// HELLO.
-    async fn handshake(
+    /// The dialing side leads with its HELLO so the accepting side learns the
+    /// requested scope; the accepting side answers by echoing the scope back.
+    /// Either way our HELLO goes out before the peer's is validated: HELLO
+    /// carries no document data, and a refused dialer relies on seeing
+    /// HELLO-then-close (rather than silence) from us.
+    async fn exchange_hellos(
         &self,
-        socket: &mut PeerSocket,
-        dialed_scope: Option<&Scope>,
-    ) -> Result<Hello, HandshakeFailed> {
-        if let Some(scope) = dialed_scope {
-            let hello = self.hello_frame(scope.clone());
-            if socket.sink.send(hello).await.is_err() {
-                return Err(HandshakeFailed { close: false });
-            }
-            await_hello(&mut socket.stream)
-                .await
-                .ok_or(HandshakeFailed { close: true })
+        socket: &mut SecureSocket,
+        dialed: Option<&Dialed>,
+    ) -> Option<Hello> {
+        if let Some(dialed) = dialed {
+            let hello = self.hello_frame(dialed.scope.clone());
+            socket.sink.send(&hello).await.ok()?;
+            recv_hello(&mut socket.stream).await
         } else {
-            let peer = await_hello(&mut socket.stream)
-                .await
-                .ok_or(HandshakeFailed { close: true })?;
+            let peer = recv_hello(&mut socket.stream).await?;
             let hello = self.hello_frame(peer.scope.clone());
-            if socket.sink.send(hello).await.is_err() {
-                return Err(HandshakeFailed { close: true });
-            }
-            Ok(peer)
+            socket.sink.send(&hello).await.ok()?;
+            Some(peer)
         }
     }
 
-    /// Reject a peer whose HELLO fails the pre-registration checks: a
-    /// mismatched protocol version (v1 peers, whose HELLO has no scope and
-    /// decodes as `Devices`, are refused here before any document data flows),
-    /// our own id looping back, or — for a dialed socket — a scope other than
-    /// the one we dialed. Logging only; the caller closes the socket on `Err`.
-    fn validate_peer(&self, peer: &Hello, dialed_scope: Option<&Scope>) -> Result<(), ()> {
-        if peer.proto != PROTOCOL_VERSION {
-            tracing::warn!(
-                peer = %peer.device_id,
-                peer_proto = peer.proto,
-                our_proto = PROTOCOL_VERSION,
-                "protocol version mismatch; refusing to sync"
-            );
-            return Err(());
-        }
-        if peer.device_id == self.device.id {
+    /// Whether the device that proved to be `peer_id` is one to say anything to:
+    /// not ourselves, and on a dialed socket the device we dialed.
+    ///
+    /// Another one answers a dial when it took over the address or announces an
+    /// id it does not own.
+    fn is_expected(&self, peer_id: &str, dialed: Option<&Dialed>) -> bool {
+        if peer_id == self.device.id {
             tracing::debug!("connected to ourselves; closing");
-            return Err(());
+            return false;
         }
-        if let Some(scope) = dialed_scope
-            && *scope != peer.scope
+        if let Some(dialed) = dialed
+            && dialed.peer_id != peer_id
+        {
+            tracing::warn!(dialed = %dialed.peer_id, answered = %peer_id, "another device answered; refusing");
+            return false;
+        }
+        true
+    }
+
+    /// Find out who is on the other end of `socket` and what they want to sync:
+    /// the handshake proves their id, and the HELLOs name the scope. `None` if
+    /// that fails or the peer is not one to sync with; the socket is closed
+    /// then.
+    async fn introduce(&self, socket: PeerSocket, dialed: Option<&Dialed>) -> Option<Introduced> {
+        let mut socket = SecureSocket::establish(socket, &self.key)
+            .await
+            .inspect_err(|err| tracing::warn!(%err, "no secure connection to a peer"))
+            .ok()?;
+        if !self.is_expected(&socket.peer_id, dialed) {
+            close_socket(socket).await;
+            return None;
+        }
+        let Some(hello) = self.exchange_hellos(&mut socket, dialed).await else {
+            close_socket(socket).await;
+            return None;
+        };
+        let peer = Peer {
+            device_id: socket.peer_id.clone(),
+            device_name: hello.device_name,
+            scope: hello.scope,
+        };
+        if let Some(dialed) = dialed
+            && dialed.scope != peer.scope
         {
             tracing::warn!(
                 peer = %peer.device_id,
-                dialed = %scope,
+                dialed = %dialed.scope,
                 answered = %peer.scope,
                 "peer answered with a different scope; refusing"
             );
-            return Err(());
+            close_socket(socket).await;
+            return None;
         }
-        Ok(())
+        Some(Introduced { socket, peer })
     }
 
-    /// `dialed_scope` is the scope a dial loop set out to sync (None for
-    /// inbound sockets, whose scope is learned from the peer's HELLO).
-    /// `owning_dialer` is the generation of the dial loop driving this
-    /// connection (None for inbound sockets), so registration knows not to
-    /// cancel its own dialer as "redundant".
+    /// Runs a connection from its first byte to its end.
+    ///
+    /// `dialed` is `None` for an inbound socket, whose peer and scope are learned
+    /// from it.
     pub(crate) async fn run_connection(
         self: &Arc<Self>,
-        mut socket: PeerSocket,
-        dialed_scope: Option<Scope>,
-        owning_dialer: Option<u64>,
+        socket: PeerSocket,
+        dialed: Option<Dialed>,
     ) -> ConnectionOutcome {
-        let peer = match self.handshake(&mut socket, dialed_scope.as_ref()).await {
-            Ok(peer) => peer,
-            Err(HandshakeFailed { close }) => {
-                if close {
-                    close_socket(socket).await;
-                }
-                return ConnectionOutcome::Failed;
-            }
-        };
-
-        if self.validate_peer(&peer, dialed_scope.as_ref()).is_err() {
-            close_socket(socket).await;
+        let introduction = self.introduce(socket, dialed.as_ref());
+        let introduced = tokio::time::timeout(INTRODUCTION_TIMEOUT, introduction).await;
+        let Some(Introduced { mut socket, peer }) = introduced.ok().flatten() else {
             return ConnectionOutcome::Failed;
-        }
+        };
         // From here on `peer.scope` is the connection's scope: it is what an
         // inbound peer asked for, and a dialed socket just verified the echo.
 
@@ -149,7 +167,8 @@ impl SyncManager {
         let doc = self.docs.get(&peer.scope);
         let key: ConnKey = (peer.device_id.clone(), peer.scope.clone());
         // Both ends come to the same answer, whichever of them dialed.
-        let dialed_by_smaller_id = dialed_scope.is_some() == (self.device.id < peer.device_id);
+        let dialed_by_smaller_id = dialed.is_some() == (self.device.id < peer.device_id);
+        let owning_dialer = dialed.map(|dialed| dialed.dialer);
         let (hangup_tx, hangup_rx) = watch::channel(false);
         let generation = self.next_generation();
         // Validation + registration must be atomic, and the guard must be
@@ -240,7 +259,7 @@ impl SyncManager {
         // us sends its HELLO before validating ours, so only its ACCEPT
         // proves it accepted us (see `pump`).
         let mut announced = false;
-        if socket.sink.send(frames::accept()).await.is_ok() {
+        if socket.sink.send(&frames::accept()).await.is_ok() {
             let registered = Registered {
                 peer: &peer,
                 doc: &doc,
@@ -261,9 +280,7 @@ impl SyncManager {
 
     fn hello_frame(&self, scope: Scope) -> Vec<u8> {
         frames::hello(&Hello {
-            device_id: self.device.id.clone(),
             device_name: self.device.name.clone(),
-            proto: PROTOCOL_VERSION,
             scope,
         })
     }
@@ -278,14 +295,14 @@ impl SyncManager {
     async fn pump(
         &self,
         conn: &Registered<'_>,
-        socket: &mut PeerSocket,
+        socket: &mut SecureSocket,
         mut hangup: watch::Receiver<bool>,
     ) -> bool {
         // The peer sends ACCEPT as soon as it has validated our HELLO, so it is due as
         // promptly as a HELLO.
         let accepted = tokio::select! {
             () = hangup_signalled(&mut hangup) => false,
-            accepted = tokio::time::timeout(HELLO_TIMEOUT, await_accept(conn, &mut socket.stream)) => {
+            accepted = tokio::time::timeout(INTRODUCTION_TIMEOUT, await_accept(conn, &mut socket.stream)) => {
                 accepted.unwrap_or(false)
             }
         };
@@ -302,7 +319,7 @@ impl SyncManager {
     }
 
     /// Takes the peer's entries in until the connection ends or the peer breaks the protocol.
-    async fn receive_entries(&self, conn: &Registered<'_>, stream: &mut PeerStream) {
+    async fn receive_entries(&self, conn: &Registered<'_>, stream: &mut SecureStream) {
         while let Some(frame) = next_frame(conn, stream).await {
             let Frame::Entry(entry) = frame else {
                 tracing::warn!(peer = %conn.peer.device_id, frame = frame.name(), "expected ENTRY; dropping connection");
@@ -340,7 +357,7 @@ impl SyncManager {
     /// removal sites, which read `announced` to decide whether a
     /// `PeerDisconnected` is owed (`emit` never blocks, so holding the lock is
     /// safe).
-    fn try_announce(&self, peer: &Hello, generation: u64) -> bool {
+    fn try_announce(&self, peer: &Peer, generation: u64) -> bool {
         let key: ConnKey = (peer.device_id.clone(), peer.scope.clone());
         let mut state = self.state.lock();
         match state.connections.get_mut(&key) {
@@ -392,7 +409,7 @@ impl SyncManager {
 /// Next frame from the peer, or `None` when the connection ended, sent something
 /// undecodable, or stayed silent past the keepalive deadline.
 /// Pings and pongs carry no frame but restart that deadline.
-async fn next_frame(conn: &Registered<'_>, stream: &mut PeerStream) -> Option<Frame> {
+async fn next_frame(conn: &Registered<'_>, stream: &mut SecureStream) -> Option<Frame> {
     loop {
         let deadline = Instant::now() + conn.keepalive.idle_timeout;
         let Ok(incoming) = tokio::time::timeout_at(deadline, stream.recv()).await else {
@@ -413,7 +430,7 @@ async fn next_frame(conn: &Registered<'_>, stream: &mut PeerStream) -> Option<Fr
 }
 
 /// Whether the peer's first frame after its HELLO is ACCEPT, which says it took our HELLO.
-async fn await_accept(conn: &Registered<'_>, stream: &mut PeerStream) -> bool {
+async fn await_accept(conn: &Registered<'_>, stream: &mut SecureStream) -> bool {
     match next_frame(conn, stream).await {
         Some(Frame::Accept) => true,
         Some(other) => {
@@ -430,7 +447,7 @@ async fn await_accept(conn: &Registered<'_>, stream: &mut PeerStream) -> bool {
 /// The history is read one entry at a time, as fast as the peer takes them.
 /// A slow peer therefore holds nothing back from the others and only ever gets entries the
 /// history still keeps.
-async fn send_entries(conn: &Registered<'_>, sink: &mut PeerSink) {
+async fn send_entries(conn: &Registered<'_>, sink: &mut SecureSink) {
     // Subscribed before the first read, so no entry can arrive unnoticed in between.
     let mut arrivals = conn.doc.subscribe();
     let mut ping_timer = tokio::time::interval_at(
@@ -441,7 +458,7 @@ async fn send_entries(conn: &Registered<'_>, sink: &mut PeerSink) {
     let mut cursor = 0;
     loop {
         while let Some(entry) = conn.doc.next_for_peer(&mut cursor, conn.generation) {
-            if sink.send(frames::entry(&entry)).await.is_err() {
+            if sink.send(&frames::entry(&entry)).await.is_err() {
                 return;
             }
         }
@@ -465,7 +482,7 @@ async fn hangup_signalled(hangup: &mut watch::Receiver<bool>) {
     let _ = hangup.wait_for(|&fired| fired).await;
 }
 
-async fn close_socket(socket: PeerSocket) {
+async fn close_socket(socket: SecureSocket) {
     if tokio::time::timeout(CLOSE_TIMEOUT, socket.sink.close())
         .await
         .is_err()
@@ -474,17 +491,8 @@ async fn close_socket(socket: PeerSocket) {
     }
 }
 
-/// The peer's HELLO, or `None` when it sent something else, sent nothing
-/// usable, or ran out the handshake clock.
-async fn await_hello(stream: &mut PeerStream) -> Option<Hello> {
-    let Ok(hello) = tokio::time::timeout(HELLO_TIMEOUT, recv_hello(stream)).await else {
-        tracing::debug!("peer did not send HELLO in time");
-        return None;
-    };
-    hello
-}
-
-async fn recv_hello(stream: &mut PeerStream) -> Option<Hello> {
+/// The peer's HELLO, or `None` when it sent something else or nothing usable.
+async fn recv_hello(stream: &mut SecureStream) -> Option<Hello> {
     loop {
         match stream.recv().await? {
             Incoming::Frame(payload) => {

@@ -20,7 +20,7 @@ pub const SERVICE_TYPE: &str = "_yoink._tcp.local.";
 /// Mirrors `yoink_core::PROTOCOL_VERSION`. Duplicated because yoink-discovery
 /// deliberately has no dependency on yoink-core; the authoritative version
 /// check happens during sync handshake, this TXT value is informational.
-const PROTOCOL_VERSION: u32 = 2;
+const PROTOCOL_VERSION: u8 = 4;
 
 /// Budget for the TXT `rooms` value. TXT records are size-constrained
 /// (individual strings cap at 255 bytes), so an announcement holds only as

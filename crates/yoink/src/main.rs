@@ -56,10 +56,13 @@
 //! (forces `--require-pairing` + manual mode, stops advertising joined
 //! room names over mDNS, and downgrades `--remote-ui=open` to the secret link).
 //!
-//! Config (`config.toml` in the config dir): `device_id` (created on first
-//! run), optional `name` override, `allowed` (paired devices, used under
-//! `--require-pairing`), `blocked` (blocked devices), `rooms` (joined rooms,
-//! rejoined — empty — on startup since history is not persisted).
+//! A device's id is the public half of the secret key in `device.key` in the
+//! config dir, created on first run.
+//!
+//! Config (`config.toml` in the config dir): optional `name` override,
+//! `allowed` (paired devices, used under `--require-pairing`), `blocked`
+//! (blocked devices), `rooms` (joined rooms, rejoined — empty — on startup
+//! since history is not persisted).
 //!
 //! [`AppCommand`]: yoink_core::AppCommand
 
@@ -82,7 +85,7 @@ use yoink_server::{ServerCtx, Settings, UiAccess};
 use yoink_sync::{RoomSettings, SyncManager, TrustSettings};
 
 use crate::app::{App, AppChannels};
-use crate::config::Config;
+use crate::config::UsableConfig;
 use crate::remote_ui::RemoteUi;
 
 // musl's own allocator serializes every allocation and holds on to freed memory.
@@ -121,7 +124,9 @@ struct Args {
 
     /// Require devices to explicitly pair before syncing the personal
     /// clipboard. Off by default: every device on your network is trusted
-    /// until you block it.
+    /// until you block it. Pairing remembers a device's key, so no other
+    /// device can take its place; compare the keys the web UI shows when you
+    /// pair.
     #[arg(long)]
     require_pairing: bool,
 
@@ -229,20 +234,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let effective = resolve_hardening(&args);
 
     let config_dir = resolve_config_dir(args.config_dir)?;
-    let mut config = Config::load_or_init(&config_dir)?;
-    // We only ever persist sanitized room names, but the config can be
-    // hand-edited; canonicalize once so unsanitized names (which could never
-    // round-trip the sync wire encoding) don't get advertised or joined.
-    let sanitized_rooms = config::sanitize_rooms(&config.rooms);
-    let config_dirty = sanitized_rooms != config.rooms;
-    config.rooms = sanitized_rooms;
+    let UsableConfig {
+        config,
+        changed: config_dirty,
+    } = config::load(&config_dir)?;
+    let key = config::load_or_create_key(&config_dir)?;
 
     let name = args
         .name
         .or_else(|| config.name.clone())
         .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
     let device = DeviceInfo {
-        id: config.device_id.clone(),
+        id: key.device_id(),
         name,
     };
 
@@ -271,7 +274,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         allowed: config.allowed.iter().cloned().collect(),
         blocked: config.blocked.iter().cloned().collect(),
     };
-    let (sync, sync_rx) = SyncManager::new(docs.clone(), device.clone(), trust, &rooms);
+    let (sync, sync_rx) = SyncManager::new(docs.clone(), key, device.name.clone(), trust, &rooms);
     // Without mDNS, peers are not found automatically, but the web UI,
     // rooms and the clipboard still work, so yoink keeps running.
     let (discovery, discovery_rx) =

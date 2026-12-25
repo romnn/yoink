@@ -9,7 +9,7 @@ use tokio::sync::{broadcast, mpsc};
 use yoink_core::{DeviceInfo, DocSet, Scope, ShareMode};
 use yoink_discovery::PeerInfo;
 use yoink_server::{PeerView, ServerCtx, Settings, UiAccess, serve};
-use yoink_sync::{RoomSettings, SyncManager, TrustSettings};
+use yoink_sync::{DeviceKey, RoomSettings, SyncManager, TrustSettings};
 
 fn peer(id: &str, name: &str, online: bool, rooms: &[&str]) -> (String, PeerView) {
     (
@@ -75,7 +75,13 @@ async fn main() -> anyhow::Result<()> {
         blocked,
         ..TrustSettings::default()
     };
-    let (sync, _events) = SyncManager::new(docs.clone(), device.clone(), trust, &rooms);
+    let (sync, _events) = SyncManager::new(
+        docs.clone(),
+        DeviceKey::generate()?,
+        device.name.clone(),
+        trust,
+        &rooms,
+    );
 
     let peers: HashMap<String, PeerView> = [
         peer("dev-mac", "mac-studio", true, &["attic", "standup"]),

@@ -115,14 +115,15 @@ impl PeerSink {
 
 impl PeerStream {
     /// Next inbound websocket traffic. Pings are answered by the websocket
-    /// layers themselves; they (and pongs and stray text) are surfaced as
+    /// layers themselves; they and pongs are surfaced as
     /// [`Incoming::Activity`] so the caller can track liveness. `None` means
-    /// the connection ended (close frame, stream end, or read error).
+    /// the connection ended (close frame, stream end, or read error) or the
+    /// peer sent text, which no device does.
     pub(crate) async fn recv(&mut self) -> Option<Incoming> {
         match self {
             PeerStream::Inbound(stream) => match stream.next().await? {
                 Ok(ws::Message::Binary(payload)) => Some(Incoming::Frame(payload)),
-                Ok(ws::Message::Close(_)) => None,
+                Ok(ws::Message::Close(_) | ws::Message::Text(_)) => None,
                 Ok(_) => Some(Incoming::Activity),
                 Err(err) => {
                     tracing::debug!(%err, "websocket read failed");
@@ -131,7 +132,7 @@ impl PeerStream {
             },
             PeerStream::Outbound(stream) => match stream.next().await? {
                 Ok(WsMessage::Binary(payload)) => Some(Incoming::Frame(payload)),
-                Ok(WsMessage::Close(_)) => None,
+                Ok(WsMessage::Close(_) | WsMessage::Text(_)) => None,
                 Ok(_) => Some(Incoming::Activity),
                 Err(err) => {
                     tracing::debug!(%err, "websocket read failed");

@@ -1,9 +1,9 @@
 //! Outbound connection establishment with reconnect backoff, one dial loop
 //! per `(peer, scope)`.
 
-use crate::connection::ConnectionOutcome;
+use crate::connection::{ConnectionOutcome, Dialed};
 use crate::socket::PeerSocket;
-use crate::{ConnKey, DialerHandle, MAX_FRAME_BYTES, State, SyncManager};
+use crate::{ConnKey, DialerHandle, MAX_MESSAGE_BYTES, State, SyncManager};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Weak;
 use std::time::Duration;
@@ -162,8 +162,11 @@ async fn dial_loop(
                     manager
                         .run_connection(
                             PeerSocket::outbound(stream),
-                            Some(scope.clone()),
-                            Some(generation),
+                            Some(Dialed {
+                                peer_id: peer_id.clone(),
+                                scope: scope.clone(),
+                                dialer: generation,
+                            }),
                         )
                         .await,
                 ),
@@ -194,8 +197,8 @@ async fn try_connect(peer: &PeerInfo) -> Option<WebSocketStream<MaybeTlsStream<T
     // Nothing the peer sends is trusted before its HELLO is validated, so one giant frame
     // must not be able to balloon memory.
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_BYTES))
-        .max_frame_size(Some(MAX_FRAME_BYTES));
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
     for addr in ordered_addrs(&peer.addrs) {
         let url = format!("ws://{}/sync", SocketAddr::new(addr, peer.port));
         match tokio::time::timeout(

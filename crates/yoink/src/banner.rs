@@ -17,9 +17,8 @@ use yoink_server::{RemoteAccess, RemoteAuth, UiAccess};
 /// best one unless `show_qr` is off.
 pub(crate) fn print(local_url: &str, device: &DeviceInfo, access: &UiAccess, show_qr: bool) {
     let style = Style::detect();
-    // A short id reads better than a full uuid and is enough to tell devices
-    // apart at a glance; fall back to the whole thing if it is unexpectedly
-    // short (never for a uuid, but device ids can be hand-edited).
+    // A short id reads better than a full public key and is enough to tell
+    // devices apart at a glance.
     let short_id = device.id.get(..8).unwrap_or(&device.id);
 
     println!();

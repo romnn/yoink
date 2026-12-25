@@ -14,21 +14,17 @@ pub use scope::{DocSet, InvalidScope, MAX_ROOM_NAME_LEN, Scope, sanitize_room_na
 
 use serde::{Deserialize, Serialize};
 
-/// Version of the peer-to-peer sync protocol. Peers with a different version
-/// refuse to sync rather than risk misinterpreting frames.
-///
-/// v2: HELLO carries a `scope` (devices vs. room) — a v1 peer would silently
-/// treat a room connection as the personal clipboard, so v1/v2 must refuse
-/// each other.
-///
-/// v3: devices hand each other single entries instead of document updates.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Version of the peer-to-peer sync protocol, sent as the first byte of every
+/// handshake message. Peers with a different version refuse to sync rather than
+/// risk misinterpreting frames.
+/// Never 1: that is the first byte of every version up to 3, which had none for the version.
+pub const PROTOCOL_VERSION: u8 = 4;
 
 /// Identity a peer announces over the wire: who is sending updates and how to
 /// present them in another device's history and device-management UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
-    /// Stable unique id (UUID) persisted in the device's config.
+    /// Stable unique id: the public key of the device, in hex.
     pub id: String,
     /// Human-readable name shown to peers (defaults to the hostname).
     pub name: String,
