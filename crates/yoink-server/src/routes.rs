@@ -8,7 +8,7 @@ use crate::state_json::build_state;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
@@ -17,6 +17,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use yoink_core::{AppCommand, Scope, sanitize_room_name};
+use yoink_sync::MAX_FRAME_BYTES;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 
@@ -29,13 +30,6 @@ const IDIOMORPH_JS: &str = include_str!("../assets/idiomorph.min.js");
 /// `/standup` can redirect to `/r/standup` without ever shadowing a real
 /// route (or a future one — `favicon.ico` is requested by browsers on spec).
 const RESERVED_PATHS: &[&str] = &["api", "ws", "sync", "r", "assets", "favicon.ico"];
-
-/// Cap for incoming WebSocket messages and frames on both upgrade routes.
-/// `/sync` is reachable from the LAN before any handshake validation, so
-/// without a cap a stranger could make us buffer arbitrarily large frames;
-/// 8 MiB comfortably fits a full-history `SYNC_STEP_2` while bounding pre-auth
-/// memory use.
-const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) fn router(ctx: ServerCtx, access: UiAccess) -> Router {
     let access = Arc::new(access);
@@ -53,7 +47,12 @@ pub(crate) fn router(ctx: ServerCtx, access: UiAccess) -> Router {
         .route("/r/{name}", get(room_page))
         .route("/assets/idiomorph.js", get(idiomorph_js))
         .route("/api/state", get(api_state))
-        .route("/api/command", post(api_command))
+        // A Share carries its text as a JSON string, like an entry in a sync
+        // frame, so the frame cap is what fits the longest text.
+        .route(
+            "/api/command",
+            post(api_command).layer(DefaultBodyLimit::max(MAX_FRAME_BYTES)),
+        )
         .route("/ws/ui", get(ws_ui))
         // Static segments win over captures in axum's router, so this only
         // sees paths no explicit route claims.
@@ -173,6 +172,9 @@ fn is_json(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
+/// Largest message taken from a web UI's socket.
+const MAX_UI_MESSAGE_BYTES: usize = 1024;
+
 async fn ws_ui(
     State(ctx): State<ServerCtx>,
     Query(query): Query<ScopeQuery>,
@@ -182,8 +184,9 @@ async fn ws_ui(
         Ok(scope) => scope,
         Err(rejection) => return rejection.into_response(),
     };
-    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
-        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+    // The page only listens on this socket.
+    ws.max_message_size(MAX_UI_MESSAGE_BYTES)
+        .max_frame_size(MAX_UI_MESSAGE_BYTES)
         .on_upgrade(move |socket| ui_socket(socket, ctx, scope))
 }
 
@@ -227,9 +230,7 @@ async fn send_state(
 }
 
 async fn sync(State(ctx): State<ServerCtx>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
-        .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| async move { ctx.sync.handle_inbound(socket).await })
+    ctx.sync.accept(ws)
 }
 
 #[cfg(test)]
@@ -288,6 +289,7 @@ mod tests {
             settings: Arc::new(parking_lot::RwLock::new(Settings {
                 mode: ShareMode::Manual,
                 clipboard_available: true,
+                refused_clip_bytes: None,
             })),
             joined_rooms: Arc::new(parking_lot::RwLock::new(BTreeSet::new())),
             commands,
@@ -588,6 +590,46 @@ mod tests {
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// A Share request as the UI sends it for `text`.
+    fn share_request(text: &str) -> Request<Body> {
+        let body = serde_json::json!({"cmd": "add_entry", "text": text, "scope": "devices"});
+        let mut req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/command")
+            .header(header::HOST, "localhost:7679")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("test request");
+        req.extensions_mut()
+            .insert(ConnectInfo::<SocketAddr>("127.0.0.1:5000".parse().unwrap()));
+        req
+    }
+
+    /// The longest text a device can share reaches the app loop, also when JSON needs six
+    /// bytes for each of its characters.
+    #[tokio::test]
+    async fn longest_text_fits_a_command() {
+        let (app, ctx) = test_app();
+        let longest = yoink_core::ClipEntry::max_text_bytes(&ctx.device);
+
+        let res = app
+            .oneshot(share_request(&"\u{1}".repeat(longest)))
+            .await
+            .unwrap();
+        // Without an app loop, only a command that passed every check gets this answer.
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn command_over_the_frame_cap_is_refused() {
+        let (app, _ctx) = test_app();
+        let res = app
+            .oneshot(share_request(&"x".repeat(MAX_FRAME_BYTES)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
     /// Any page open in a local browser can send these; none may reach the app loop.
     #[tokio::test]
     async fn forged_commands_from_other_websites_are_refused() {
@@ -714,7 +756,10 @@ mod tests {
     #[tokio::test]
     async fn api_state_defaults_to_the_devices_scope() {
         let (app, ctx) = test_app();
-        ctx.docs.devices().add_entry(&ctx.device, "hello".into());
+        ctx.docs
+            .devices()
+            .add_entry(&ctx.device, "hello".into())
+            .unwrap();
         let res = app.oneshot(local_request("/api/state")).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let state = json_body(res).await;
@@ -728,7 +773,8 @@ mod tests {
         let room = Scope::room("attic");
         ctx.docs
             .get_or_create(&room)
-            .add_entry(&ctx.device, "room note".into());
+            .add_entry(&ctx.device, "room note".into())
+            .unwrap();
         ctx.joined_rooms.write().insert("attic".into());
         let res = app
             .oneshot(local_request("/api/state?scope=room:attic"))

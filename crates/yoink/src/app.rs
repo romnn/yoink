@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use yoink_clipboard::{ClipboardEvent, ClipboardHandle};
-use yoink_core::{AppCommand, ClipDoc, DeviceInfo, DocSet, DocUpdate, Scope, sanitize_room_name};
+use yoink_core::{AppCommand, ClipDoc, ClipEntry, DeviceInfo, DocSet, Scope, sanitize_room_name};
 use yoink_discovery::{Discovery, DiscoveryEvent, PeerInfo};
 use yoink_server::PeerView;
 use yoink_sync::{SyncEvent, SyncManager};
@@ -29,8 +29,8 @@ use crate::config::Config;
 pub(crate) const COPY_DEDUPE_WINDOW: usize = 3;
 
 /// Capacity of the merged doc-event channel all per-scope forwarders feed.
-/// Matches the underlying per-doc broadcast capacity, so the forwarders (and
-/// not this channel) are where sustained backpressure surfaces as a lag.
+/// A forwarder that finds it full waits, and reports everything that changed
+/// meanwhile as one event.
 pub(crate) const DOC_EVENT_QUEUE: usize = 256;
 
 /// Whether a newly produced text should be skipped because it already
@@ -42,8 +42,8 @@ pub(crate) fn is_duplicate(text: &str, recent: &[String]) -> bool {
     recent.iter().any(|recent_text| recent_text == text)
 }
 
-/// Auto-apply freshness window. A `SYNC_STEP_2` backlog apply is
-/// indistinguishable from a live UPDATE at this layer, so without a
+/// Auto-apply freshness window. An entry from a peer's backlog is
+/// indistinguishable from one it just created at this layer, so without a
 /// freshness gate a peer (re)connecting would clobber the local clipboard
 /// with its newest *backlog* entry, however old. Tradeoff: devices whose
 /// clocks disagree by more than this window lose auto-apply, but they never
@@ -51,8 +51,8 @@ pub(crate) fn is_duplicate(text: &str, recent: &[String]) -> bool {
 /// than silently overwriting the user's clipboard with stale data.
 pub(crate) const AUTO_APPLY_MAX_AGE: Duration = Duration::from_secs(30);
 
-/// Inputs for deciding whether the latest entry of a remotely-originated doc
-/// update should be written to the OS clipboard. Only ever evaluated for the
+/// Inputs for deciding whether the latest entry of the personal clipboard
+/// should be written to the OS clipboard. Only ever evaluated for the
 /// `devices` scope in `mirror` mode: rooms never touch the OS clipboard
 /// passively, and the other modes never auto-apply (DESIGN.md).
 pub(crate) struct AutoApplyCheck<'a> {
@@ -60,8 +60,7 @@ pub(crate) struct AutoApplyCheck<'a> {
     pub clipboard_available: bool,
     pub self_device_id: &'a str,
     pub entry_device_id: &'a str,
-    pub entry_id: &'a str,
-    pub last_applied_entry_id: Option<&'a str>,
+    pub already_applied: bool,
     pub entry_created_at_ms: u64,
     pub now_ms: u64,
 }
@@ -76,7 +75,7 @@ impl AutoApplyCheck<'_> {
             && self.clipboard_available
             && fresh
             && self.entry_device_id != self.self_device_id
-            && self.last_applied_entry_id != Some(self.entry_id)
+            && !self.already_applied
     }
 }
 
@@ -94,6 +93,28 @@ pub(crate) fn plan_add_entry(scope: &Scope, duplicate_of_latest: bool) -> AddEnt
         add_to_doc: !duplicate_of_latest,
         mirror_to_clipboard: scope.is_devices(),
     }
+}
+
+/// Adds `text` to `doc` unless it is `redundant`, and returns its size when it
+/// is too large to share.
+///
+/// `None`, for a text that got an entry or needed none, is what ends the
+/// report of an earlier refusal.
+pub(crate) fn share(
+    doc: &ClipDoc,
+    device: &DeviceInfo,
+    text: String,
+    redundant: bool,
+) -> Option<usize> {
+    if redundant {
+        return None;
+    }
+    let text_bytes = text.len();
+    let refused = doc.add_entry(device, text).err().map(|_| text_bytes);
+    if refused.is_some() {
+        tracing::info!(text_bytes, "text is too large to share");
+    }
+    refused
 }
 
 /// Registry policy when a peer's mDNS announcement disappears: peers worth
@@ -150,54 +171,30 @@ impl BackgroundWrite {
     }
 }
 
-/// What a per-scope forwarder feeds into the loop's merged doc channel.
-pub(crate) enum DocEvent {
-    Update {
-        scope: Scope,
-        update: DocUpdate,
-    },
-    /// The forwarder's broadcast receiver lagged: updates were lost, so the
-    /// UI is refreshed (it rebuilds the history from the doc regardless).
-    Lagged,
-}
-
-/// Spawn the task forwarding `doc`'s update stream into the merged channel,
-/// tagged with its scope. The subscription is taken *before* the task is
+/// Spawn the task that reports every change of `doc` into the merged channel
+/// as its scope. The subscription is taken *before* the task is
 /// spawned, so wiring forwarders up before sync (or the server) exists
-/// guarantees no update slips past the loop — broadcast receivers only see
-/// messages sent after subscribing.
+/// guarantees no change slips past the loop.
 pub(crate) fn spawn_doc_forwarder(
     scope: Scope,
     doc: &ClipDoc,
-    events: mpsc::Sender<DocEvent>,
+    events: mpsc::Sender<Scope>,
 ) -> tokio::task::JoinHandle<()> {
-    let updates = doc.subscribe();
-    tokio::spawn(forward_doc_updates(scope, updates, events))
+    let changes = doc.subscribe();
+    tokio::spawn(forward_doc_changes(scope, changes, events))
 }
 
-async fn forward_doc_updates(
+async fn forward_doc_changes(
     scope: Scope,
-    mut updates: broadcast::Receiver<DocUpdate>,
-    events: mpsc::Sender<DocEvent>,
+    mut changes: watch::Receiver<u64>,
+    events: mpsc::Sender<Scope>,
 ) {
-    loop {
-        let event = match updates.recv().await {
-            Ok(update) => DocEvent::Update {
-                scope: scope.clone(),
-                update,
-            },
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, %scope, "doc update receiver lagged; forcing UI refresh");
-                DocEvent::Lagged
-            }
-            // The doc outlives its forwarder for every scope we sync, so a
-            // closed stream means the doc was dropped (room left) and the
-            // forwarder is done.
-            Err(broadcast::error::RecvError::Closed) => return,
-        };
-        // The app loop owning the receiver is the only thing that stops on
-        // its own; without it there is nobody left to forward to.
-        if events.send(event).await.is_err() {
+    // The doc outlives its forwarder for every scope we sync, so a closed
+    // stream means the doc was dropped (room left) and the forwarder is done.
+    // The app loop owning the receiver is the only thing that stops on its
+    // own; without it there is nobody left to forward to.
+    while changes.changed().await.is_ok() {
+        if events.send(scope.clone()).await.is_err() {
             return;
         }
     }
@@ -212,7 +209,7 @@ async fn forward_doc_updates(
 pub(crate) fn wire_scopes(
     docs: &DocSet,
     rooms: &[String],
-    doc_events_tx: &mpsc::Sender<DocEvent>,
+    doc_events_tx: &mpsc::Sender<Scope>,
 ) -> HashMap<Scope, tokio::task::JoinHandle<()>> {
     let mut forwarders = HashMap::new();
     let scopes = std::iter::once(Scope::Devices).chain(rooms.iter().map(Scope::room));
@@ -230,8 +227,8 @@ pub(crate) fn wire_scopes(
 pub(crate) struct AppChannels {
     /// OS clipboard `Copied` events.
     pub clipboard: mpsc::Receiver<ClipboardEvent>,
-    /// Merged per-scope doc updates (and lag signals) from the forwarders.
-    pub doc: mpsc::Receiver<DocEvent>,
+    /// The scopes whose doc changed, merged from the forwarders.
+    pub doc: mpsc::Receiver<Scope>,
     /// mDNS peer found/lost events; closed when discovery is unavailable.
     pub discovery: mpsc::Receiver<DiscoveryEvent>,
     /// Per-scope peer connect/disconnect events from sync.
@@ -265,14 +262,14 @@ pub(crate) struct App {
     pub notify: broadcast::Sender<()>,
     pub config: Config,
     pub config_dir: PathBuf,
-    /// Id of the last remote entry written to the OS clipboard, so a peer
-    /// resending the same state never re-applies it.
-    pub last_applied_entry_id: Option<String>,
+    /// The last remote entry written to the OS clipboard, which is still the
+    /// latest one when an older entry arrives and is not applied again.
+    pub last_applied_entry: Option<Arc<ClipEntry>>,
     pub config_dirty: bool,
     pub config_write: BackgroundWrite,
     /// Sender side of the merged doc channel, kept so `JoinRoom` can wire up
     /// the new room's forwarder.
-    pub doc_events_tx: mpsc::Sender<DocEvent>,
+    pub doc_events_tx: mpsc::Sender<Scope>,
     /// Per-scope forwarder tasks, aborted on `LeaveRoom` so a left room
     /// stops producing doc events.
     pub forwarders: HashMap<Scope, tokio::task::JoinHandle<()>>,
@@ -290,7 +287,7 @@ impl App {
                 Some(event) = ch.clipboard.recv() => self.on_clipboard(event),
                 // The loop holds a sender (`doc_events_tx`), so this channel
                 // can never close from under the select.
-                Some(event) = ch.doc.recv() => self.on_doc_event(event),
+                Some(scope) = ch.doc.recv() => self.on_doc_change(&scope),
                 // Closed when discovery is unavailable, so this arm never
                 // matches then.
                 Some(event) = ch.discovery.recv() => self.on_discovery(event),
@@ -336,28 +333,33 @@ impl App {
         // Clipboard capture is hard-wired to the devices scope: the OS
         // clipboard never feeds a room.
         let devices = self.docs.devices();
-        if is_duplicate(&text, &recent_texts(&devices, COPY_DEDUPE_WINDOW)) {
-            return;
-        }
-        // The resulting doc update comes back through our own subscription,
-        // which notifies the UI.
-        devices.add_entry(&self.device, text);
+        let redundant = is_duplicate(&text, &recent_texts(&devices, COPY_DEDUPE_WINDOW));
+        // The doc change of an added entry comes back through our own
+        // subscription, which notifies the UI.
+        let refused = share(&devices, &self.device, text, redundant);
+        self.report_refusal(refused);
     }
 
-    fn on_doc_event(&mut self, event: DocEvent) {
-        match event {
-            DocEvent::Update { scope, update } => self.on_doc_update(&scope, &update),
-            DocEvent::Lagged => self.notify_ui(),
+    /// Shows in the UI that the last text offered to the personal clipboard
+    /// was too large to share, or stops showing it after one that was not.
+    fn report_refusal(&mut self, refused_clip_bytes: Option<usize>) {
+        {
+            let mut settings = self.settings.write();
+            if settings.refused_clip_bytes == refused_clip_bytes {
+                return;
+            }
+            settings.refused_clip_bytes = refused_clip_bytes;
         }
+        self.notify_ui();
     }
 
-    fn on_doc_update(&mut self, scope: &Scope, update: &DocUpdate) {
+    fn on_doc_change(&mut self, scope: &Scope) {
         // Auto-apply is exclusive to the devices scope and only in `mirror`
-        // mode (gated by `auto_apply`): a room update never touches the OS
+        // mode (gated by `auto_apply`): a room entry never touches the OS
         // clipboard passively, no matter who sent it — copying out of a room
         // is always a deliberate `CopyEntry`.
+        // An entry of our own is never applied, see `AutoApplyCheck`.
         if scope.is_devices()
-            && update.origin.is_some()
             && let Some(entry) = self.docs.devices().latest()
         {
             let check = AutoApplyCheck {
@@ -365,14 +367,13 @@ impl App {
                 clipboard_available: self.clipboard.available(),
                 self_device_id: &self.device.id,
                 entry_device_id: &entry.device_id,
-                entry_id: &entry.id,
-                last_applied_entry_id: self.last_applied_entry_id.as_deref(),
+                already_applied: self.last_applied_entry.as_ref() == Some(&entry),
                 entry_created_at_ms: entry.created_at_ms,
                 now_ms: yoink_core::now_ms(),
             };
             if check.should_apply() {
-                self.clipboard.set_text(entry.text);
-                self.last_applied_entry_id = Some(entry.id);
+                self.clipboard.set_text(entry.text.clone());
+                self.last_applied_entry = Some(entry);
             }
         }
         self.notify_ui();
@@ -466,14 +467,16 @@ impl App {
                 // (window 1): re-sharing an older text should still create a
                 // new entry, unlike passive clipboard polls.
                 let plan = plan_add_entry(&scope, is_duplicate(&text, &recent_texts(&doc, 1)));
-                if plan.add_to_doc {
-                    doc.add_entry(&self.device, text.clone());
+                let refused = share(&doc, &self.device, text.clone(), !plan.add_to_doc);
+                if scope.is_devices() {
+                    self.report_refusal(refused);
                 }
                 // Mirror the shared entry into the sharing device's own
                 // clipboard so a paste right after "Share" does what users
                 // expect — even when the duplicate entry itself was skipped.
                 // Room adds never mirror: sharing into a room is not a copy.
-                if plan.mirror_to_clipboard {
+                // A text too large to share stays out of the clipboard too.
+                if plan.mirror_to_clipboard && refused.is_none() {
                     self.clipboard.set_text(text);
                 }
             }
@@ -484,8 +487,12 @@ impl App {
                 };
                 // Copying *out* of a room is a deliberate action and therefore
                 // allowed; only passive capture/auto-apply is devices-only.
-                if let Some(entry) = doc.entries().into_iter().find(|entry| entry.id == id) {
-                    self.clipboard.set_text(entry.text);
+                if let Some(entry) = doc
+                    .entries()
+                    .into_iter()
+                    .find(|entry| entry.local_id() == id)
+                {
+                    self.clipboard.set_text(entry.text.clone());
                 } else {
                     tracing::warn!(%id, %scope, "copy requested for unknown entry");
                 }
@@ -628,7 +635,7 @@ fn recent_texts(doc: &ClipDoc, n: usize) -> Vec<String> {
         .into_iter()
         .rev()
         .take(n)
-        .map(|entry| entry.text)
+        .map(|entry| entry.text.clone())
         .collect()
 }
 
@@ -644,8 +651,7 @@ mod tests {
             clipboard_available: true,
             self_device_id: "self",
             entry_device_id: "peer",
-            entry_id: "e1",
-            last_applied_entry_id: None,
+            already_applied: false,
             entry_created_at_ms: 1_000_000,
             now_ms: 1_000_000,
         }
@@ -711,15 +717,7 @@ mod tests {
     fn auto_apply_never_reapplies_the_same_entry() {
         assert!(
             !AutoApplyCheck {
-                last_applied_entry_id: Some("e1"),
-                ..base()
-            }
-            .should_apply()
-        );
-        assert!(
-            AutoApplyCheck {
-                entry_id: "e2",
-                last_applied_entry_id: Some("e1"),
+                already_applied: true,
                 ..base()
             }
             .should_apply()
@@ -739,7 +737,7 @@ mod tests {
         assert!(at(now - 1_000).should_apply());
         // Boundary: exactly the window edge still applies.
         assert!(at(now - max).should_apply());
-        // One past the edge: a backlog entry replayed via SYNC_STEP_2 on
+        // One past the edge: a backlog entry handed over on
         // (re)connect must not clobber the local clipboard.
         assert!(!at(now - max - 1).should_apply());
         // Clock skew works in both directions.
@@ -773,29 +771,46 @@ mod tests {
         assert!(fresh.mirror_to_clipboard);
     }
 
+    /// A text too large to share is refused and reported, and the next text that is not
+    /// refused, whether it gets an entry or repeats one, ends the report.
+    #[test]
+    fn too_large_a_text_is_refused_until_one_is_not() {
+        let doc = ClipDoc::new();
+        let device = device("d1");
+        let too_large = "x".repeat(yoink_core::MAX_ENTRY_BYTES);
+
+        assert_eq!(
+            share(&doc, &device, too_large.clone(), false),
+            Some(too_large.len())
+        );
+        assert!(doc.latest().is_none(), "nothing of it is shared");
+
+        assert_eq!(share(&doc, &device, "fits".into(), false), None);
+        assert_eq!(doc.latest().expect("the text was added").text, "fits");
+
+        assert_eq!(
+            share(&doc, &device, too_large.clone(), false),
+            Some(too_large.len())
+        );
+        assert_eq!(share(&doc, &device, "fits".into(), true), None);
+        assert_eq!(doc.entries().len(), 1, "a repeated text adds nothing");
+    }
+
     #[tokio::test]
-    async fn forwarder_tags_updates_with_their_scope() {
+    async fn forwarder_reports_changes_as_their_scope() {
         let (events_tx, mut events_rx) = mpsc::channel(8);
         let scope = Scope::room("attic");
         let forwarder = {
             let doc = ClipDoc::new();
             let forwarder = spawn_doc_forwarder(scope.clone(), &doc, events_tx);
 
-            doc.add_entry(&device("d1"), "hello".into());
-            match events_rx.recv().await.expect("forwarder is alive") {
-                DocEvent::Update {
-                    scope: event_scope,
-                    update,
-                } => {
-                    assert_eq!(event_scope, scope);
-                    assert!(update.origin.is_none(), "local add carries no origin");
-                }
-                DocEvent::Lagged => panic!("no lag expected"),
-            }
+            doc.add_entry(&device("d1"), "hello".into())
+                .expect("a short text fits");
+            assert_eq!(events_rx.recv().await.expect("forwarder is alive"), scope);
             forwarder
         };
 
-        // The doc is dropped with its block, which closes its broadcast
+        // The doc is dropped with its block, which closes its change
         // stream and ends the forwarder — the same way leaving a room would
         // after the abort.
         forwarder.await.expect("forwarder exits cleanly");

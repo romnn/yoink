@@ -3,7 +3,7 @@
 ## Two sharing scopes
 
 yoink has (or is architected toward) two kinds of shared space, both backed by
-the same CRDT machinery:
+the same bounded history:
 
 | | **Devices** (personal) | **Rooms** (`/myroom`) |
 |---|---|---|
@@ -29,9 +29,9 @@ The architecture was shaped so rooms are an extension, not a rework:
 - **Docs**: `ClipDoc` is already self-contained. Rooms = a registry
   `scope -> Arc<ClipDoc>` where scope is `devices` or `room:{name}`. Docs are
   in-memory only; restart means clean history for every scope.
-- **Sync**: the HELLO frame gains a `scope` field (protocol v2). One WebSocket
-  connection per `(peer, scope)`; everything else — handshake, SYNC_STEP_1/2,
-  origin-tagged fan-out, dial rule, backoff — is reused unchanged. The
+- **Sync**: the HELLO frame carries a `scope` field. One WebSocket
+  connection per `(peer, scope)`; everything else — handshake, handing
+  entries over, dial rule, backoff — is the same for every scope. The
   trust model applies only to the `devices` scope; a `room:{name}` HELLO is
   accepted iff we currently have that room open.
 - **Discovery**: instances advertise joined room names in their mDNS TXT
@@ -52,9 +52,22 @@ The architecture was shaped so rooms are an extension, not a rework:
 
 ## History presentation
 
-The CRDT array keeps a capped in-memory history (200 entries) while the
-process runs — that is what makes sync robust across disconnects during a
-session. The UI presents a flat **Shared** list for devices and rooms. There
+A history is a set of immutable entries, kept in memory while the process
+runs. Every device sorts the entries it has seen by the same total order —
+first by `seq`, which a device sets to one more than the newest entry it
+holds when it adds one — and keeps the newest up to the first entry that
+reaches 200 entries or 4 MiB. What a device keeps therefore depends only on
+which entries it has seen, not on the order or the route they arrived by, so
+devices that exchanged their entries hold the same history, and an entry that
+fell out never comes back. Devices only ever hand each other entries: there is
+no way to delete one, and a single entry is at most 1 MiB. That is what makes
+sync robust across disconnects during a session and keeps memory bounded
+whatever a peer sends. A device also does not keep an entry whose `seq` is
+more than a minute above its own clock in milliseconds: no history gets there
+by counting its entries, and an entry up there would leave no room above it
+for the ones added later. Its own entries never go above its clock, so what a
+peer sent cannot make other devices refuse them. An entry has no id of its own
+on the wire, so none can pose as another. The UI presents a flat **Shared** list for devices and rooms. There
 is no "current clipboard" card anymore: in manual and auto-share modes,
 entries are things you may copy deliberately; only `mirror` writes received
 entries to the OS clipboard automatically.

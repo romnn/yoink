@@ -1,16 +1,14 @@
-//! Core data model for yoink: the CRDT-backed shared clipboard document.
+//! Core data model for yoink: clipboard entries and the bounded history that holds them.
 //!
-//! Everything network- and platform-specific lives in sibling crates; this
-//! crate only knows about clipboard entries and the yrs document that holds
-//! them.
+//! Everything network- and platform-specific lives in sibling crates.
 
 mod doc;
 mod entry;
 mod mode;
 mod scope;
 
-pub use doc::{ClipDoc, DocError, DocUpdate};
-pub use entry::{ClipEntry, now_ms};
+pub use doc::{ClipDoc, MAX_HISTORY, MAX_HISTORY_BYTES};
+pub use entry::{ClipEntry, MAX_ENTRY_BYTES, TooLarge, now_ms};
 pub use mode::ShareMode;
 pub use scope::{DocSet, InvalidScope, MAX_ROOM_NAME_LEN, Scope, sanitize_room_name};
 
@@ -22,11 +20,9 @@ use serde::{Deserialize, Serialize};
 /// v2: HELLO carries a `scope` (devices vs. room) — a v1 peer would silently
 /// treat a room connection as the personal clipboard, so v1/v2 must refuse
 /// each other.
-pub const PROTOCOL_VERSION: u32 = 2;
-
-/// Maximum number of clipboard entries kept in the shared history. Older
-/// entries are pruned from the front of the CRDT array.
-pub const MAX_HISTORY: u32 = 200;
+///
+/// v3: devices hand each other single entries instead of document updates.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Identity a peer announces over the wire: who is sending updates and how to
 /// present them in another device's history and device-management UI.

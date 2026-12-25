@@ -10,16 +10,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use yoink_core::{ClipDoc, ClipEntry, DeviceInfo, DocSet, PROTOCOL_VERSION, Scope};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use yoink_core::{
+    ClipDoc, ClipEntry, DeviceInfo, DocSet, MAX_ENTRY_BYTES, MAX_HISTORY, MAX_HISTORY_BYTES,
+    PROTOCOL_VERSION, Scope,
+};
 use yoink_discovery::PeerInfo;
-use yoink_sync::{SyncEvent, SyncManager, TrustSettings};
+use yoink_sync::{MAX_FRAME_BYTES, SyncEvent, SyncManager, TrustSettings};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 const TAG_HELLO: u8 = 0x01;
-const TAG_SYNC_STEP_1: u8 = 0x02;
-const TAG_SYNC_STEP_2: u8 = 0x03;
-const TAG_UPDATE: u8 = 0x04;
+const TAG_ACCEPT: u8 = 0x02;
+const TAG_ENTRY: u8 = 0x03;
 
 struct Stack {
     docs: Arc<DocSet>,
@@ -98,7 +101,7 @@ async fn sync_route(
     axum::extract::State(manager): axum::extract::State<Arc<SyncManager>>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> axum::response::Response {
-    ws.on_upgrade(move |socket| async move { manager.handle_inbound(socket).await })
+    manager.accept(ws)
 }
 
 fn peer_info(stack: &Stack) -> PeerInfo {
@@ -192,12 +195,17 @@ fn connect_mutually(a: &Stack, b: &Stack) {
 type RawClient =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Connect to a stack's `/sync` endpoint as a bare websocket client. `None`
-/// if the dial fails, so the calling test fails in test context.
+/// Connect to a stack's `/sync` endpoint as a bare websocket client that takes messages of
+/// any size. `None` if the dial fails, so the calling test fails in test context.
 async fn raw_connect(addr: SocketAddr) -> Option<RawClient> {
-    let (stream, _response) = tokio_tungstenite::connect_async(format!("ws://{addr}/sync"))
-        .await
-        .ok()?;
+    let config = WebSocketConfig::default()
+        .max_message_size(None)
+        .max_frame_size(None);
+    let url = format!("ws://{addr}/sync");
+    let (stream, _response) =
+        tokio_tungstenite::connect_async_with_config(url, Some(config), false)
+            .await
+            .ok()?;
     Some(stream)
 }
 
@@ -208,10 +216,14 @@ fn tagged(tag: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 fn hello_frame(device_id: &str, device_name: &str, scope: &str) -> Vec<u8> {
+    hello_frame_with_proto(device_id, device_name, scope, PROTOCOL_VERSION)
+}
+
+fn hello_frame_with_proto(device_id: &str, device_name: &str, scope: &str, proto: u32) -> Vec<u8> {
     let json = serde_json::json!({
         "device_id": device_id,
         "device_name": device_name,
-        "proto": PROTOCOL_VERSION,
+        "proto": proto,
         "scope": scope,
     });
     // Serializing a `serde_json::Value` cannot fail; the default mirrors the
@@ -241,7 +253,7 @@ async fn raw_recv(client: &mut RawClient) -> Option<Vec<u8>> {
 }
 
 /// Drive a raw client through the handshake in `scope`: send our HELLO, read
-/// the server's HELLO and `SYNC_STEP_1`, and return the server's state vector.
+/// the server's HELLO and ACCEPT, and accept the server in turn.
 /// `None` if the server deviates from the handshake, so the calling test fails
 /// in test context rather than this helper panicking.
 async fn raw_handshake(
@@ -249,16 +261,85 @@ async fn raw_handshake(
     device_id: &str,
     device_name: &str,
     scope: &str,
-) -> Option<Vec<u8>> {
+) -> Option<()> {
     raw_send(client, hello_frame(device_id, device_name, scope)).await;
     let hello = raw_recv(client).await?;
     let (&hello_tag, _) = hello.split_first()?;
     if hello_tag != TAG_HELLO {
         return None;
     }
-    let step1 = raw_recv(client).await?;
-    let (&step1_tag, state_vector) = step1.split_first()?;
-    (step1_tag == TAG_SYNC_STEP_1).then(|| state_vector.to_vec())
+    if raw_recv(client).await? != [TAG_ACCEPT] {
+        return None;
+    }
+    raw_send(client, vec![TAG_ACCEPT]).await;
+    Some(())
+}
+
+/// An entry as the device `device_id` would have created it at place `seq`.
+fn peer_entry(device_id: &str, seq: u64, text: impl Into<String>) -> ClipEntry {
+    let device = DeviceInfo {
+        id: device_id.into(),
+        name: format!("device-{device_id}"),
+    };
+    // Built by hand so that tests can also make entries no device would create.
+    ClipEntry {
+        seq,
+        created_at_ms: yoink_core::now_ms(),
+        device_id: device.id,
+        device_name: device.name,
+        text: text.into(),
+    }
+}
+
+fn entry_frame(entry: &ClipEntry) -> Vec<u8> {
+    // A struct of strings and integers cannot fail to serialize.
+    tagged(TAG_ENTRY, &serde_json::to_vec(entry).unwrap_or_default())
+}
+
+/// The next frame as an entry; `None` if the server closed, stayed silent or sent
+/// something else.
+async fn raw_recv_entry(client: &mut RawClient) -> Option<ClipEntry> {
+    let frame = raw_recv(client).await?;
+    let (&tag, payload) = frame.split_first()?;
+    if tag != TAG_ENTRY {
+        return None;
+    }
+    serde_json::from_slice(payload).ok()
+}
+
+/// Whether the server closes the connection within [`TIMEOUT`], whatever it sends first.
+async fn raw_closed(client: &mut RawClient) -> bool {
+    let closed = async {
+        while let Some(Ok(message)) = client.next().await {
+            if matches!(message, WsMessage::Close(_)) {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(TIMEOUT, closed).await.is_ok()
+}
+
+/// `entry` with its text grown until the entry is as large as one may be.
+fn grown_to_the_limit(mut entry: ClipEntry) -> ClipEntry {
+    entry
+        .text
+        .push_str(&"x".repeat(MAX_ENTRY_BYTES - entry.size()));
+    entry
+}
+
+fn texts(doc: &ClipDoc) -> Vec<String> {
+    doc.entries()
+        .iter()
+        .map(|entry| entry.text.clone())
+        .collect()
+}
+
+fn bytes(doc: &ClipDoc) -> usize {
+    doc.entries().iter().map(|entry| entry.size()).sum()
+}
+
+fn has(doc: &ClipDoc, text: &str) -> bool {
+    doc.entries().iter().any(|entry| entry.text == text)
 }
 
 #[test]
@@ -293,13 +374,13 @@ async fn mutual_allow_connects_once_and_syncs_both_ways() {
     })
     .await;
 
-    a.doc.add_entry(&a.device, "from a".into());
+    a.doc.add_entry(&a.device, "from a".into()).unwrap();
     wait_for("entry from a to reach b", || {
         b.doc.entries().iter().any(|e| e.text == "from a")
     })
     .await;
 
-    b.doc.add_entry(&b.device, "from b".into());
+    b.doc.add_entry(&b.device, "from b".into()).unwrap();
     wait_for("entry from b to reach a", || {
         a.doc.entries().iter().any(|e| e.text == "from b")
     })
@@ -315,7 +396,7 @@ async fn one_sided_allow_is_refused() {
     let mut b = stack("bbb", &[]).await.expect("test stack");
     connect_mutually(&a, &b);
 
-    a.doc.add_entry(&a.device, "secret".into());
+    a.doc.add_entry(&a.device, "secret".into()).unwrap();
 
     // Give A's dialer ample time for several (refused) attempts.
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -332,7 +413,7 @@ async fn one_sided_allow_is_refused() {
         );
     }
     // B sends its HELLO before validating ours and only then closes, so A's
-    // handshake "succeeds" — but B never sends a post-HELLO frame, so A must
+    // handshake "succeeds" — but B never sends ACCEPT, so A must
     // not announce the peer (no connected/disconnected flapping).
     if let Ok(event) = a.events.try_recv() {
         panic!("A must not emit any event for a peer that refused it: {event:?}");
@@ -353,7 +434,9 @@ async fn default_trust_model_connects_without_pairing() {
     )
     .await;
 
-    b.doc.add_entry(&b.device, "no pairing needed".into());
+    b.doc
+        .add_entry(&b.device, "no pairing needed".into())
+        .unwrap();
     wait_for("entry reaches a without any pairing", || {
         a.doc
             .entries()
@@ -375,7 +458,7 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
         .expect("test stack");
     connect_mutually(&a, &b);
 
-    a.doc.add_entry(&a.device, "blocked secret".into());
+    a.doc.add_entry(&a.device, "blocked secret".into()).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
     assert!(!b.manager.is_trusted("aaa"));
@@ -401,7 +484,7 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
     )
     .await;
 
-    a.doc.add_entry(&a.device, "after unblock".into());
+    a.doc.add_entry(&a.device, "after unblock".into()).unwrap();
     wait_for("entry reaches b after unblock", || {
         b.doc.entries().iter().any(|e| e.text == "after unblock")
     })
@@ -463,7 +546,9 @@ async fn dialer_reconnects_after_peer_returns() {
     )
     .await;
 
-    b.doc.add_entry(&b.device, "after reconnect".into());
+    b.doc
+        .add_entry(&b.device, "after reconnect".into())
+        .unwrap();
     wait_for("entry to reach a after reconnect", || {
         a.doc.entries().iter().any(|e| e.text == "after reconnect")
     })
@@ -476,23 +561,19 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
 
     // First connection for "zzz" completes handshake + initial sync.
     let mut client1 = raw_connect(a.addr).await.expect("connect to test stack");
-    let _server_sv = raw_handshake(&mut client1, "zzz", "raw-1", "devices")
+    raw_handshake(&mut client1, "zzz", "raw-1", "devices")
         .await
         .expect("handshake");
-    let fresh = ClipDoc::new();
-    raw_send(&mut client1, tagged(TAG_SYNC_STEP_1, &fresh.state_vector())).await;
     expect_event(
         &mut a.events,
         connected_event("zzz", "raw-1", Scope::Devices),
     )
     .await;
-    let reply = raw_recv(&mut client1).await.expect("SYNC_STEP_2 reply");
-    assert_eq!(reply[0], TAG_SYNC_STEP_2);
 
     // Second connection for the same device id must take over: the old
     // socket is hung up and the new one syncs.
     let mut client2 = raw_connect(a.addr).await.expect("connect to test stack");
-    let server_sv = raw_handshake(&mut client2, "zzz", "raw-2", "devices")
+    raw_handshake(&mut client2, "zzz", "raw-2", "devices")
         .await
         .expect("handshake");
 
@@ -509,14 +590,11 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
     // The takeover may re-announce the peer without an intervening
     // disconnect; what must never happen is a PeerDisconnected for "zzz"
     // while the new connection is live.
-    let remote = ClipDoc::new();
-    let remote_device = DeviceInfo {
-        id: "zzz".into(),
-        name: "raw-2".into(),
-    };
-    remote.add_entry(&remote_device, "via takeover".into());
-    let diff = remote.diff(&server_sv).unwrap();
-    raw_send(&mut client2, tagged(TAG_SYNC_STEP_2, &diff)).await;
+    raw_send(
+        &mut client2,
+        entry_frame(&peer_entry("zzz", 1, "via takeover")),
+    )
+    .await;
 
     wait_for("takeover entry to reach the server doc", || {
         a.doc.entries().iter().any(|e| e.text == "via takeover")
@@ -534,12 +612,11 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
         );
     }
 
-    // Updates keep flowing outward through the surviving connection.
-    a.doc.add_entry(&a.device, "to client".into());
-    let update = raw_recv(&mut client2).await.expect("UPDATE frame");
-    assert_eq!(update[0], TAG_UPDATE);
-    remote.apply_update(&update[1..], Some("aaa")).unwrap();
-    assert!(remote.entries().iter().any(|e| e.text == "to client"));
+    // Entries keep flowing outward through the surviving connection, and the
+    // one this peer delivered is not handed back to it.
+    a.doc.add_entry(&a.device, "to client".into()).unwrap();
+    let entry = raw_recv_entry(&mut client2).await.expect("ENTRY frame");
+    assert_eq!(entry.text, "to client");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -584,7 +661,7 @@ async fn keepalive_pings_keep_an_idle_connection_alive() {
         panic!("idle but healthy connection must not flap: {event:?}");
     }
 
-    a.doc.add_entry(&a.device, "still alive".into());
+    a.doc.add_entry(&a.device, "still alive".into()).unwrap();
     wait_for("entry to reach b after idle period", || {
         b.doc.entries().iter().any(|e| e.text == "still alive")
     })
@@ -598,11 +675,9 @@ async fn silent_peer_is_hung_up_after_idle_timeout() {
         .set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
 
     let mut client = raw_connect(a.addr).await.expect("connect to test stack");
-    let _server_sv = raw_handshake(&mut client, "zzz", "raw-silent", "devices")
+    raw_handshake(&mut client, "zzz", "raw-silent", "devices")
         .await
         .expect("handshake");
-    let fresh = ClipDoc::new();
-    raw_send(&mut client, tagged(TAG_SYNC_STEP_1, &fresh.state_vector())).await;
     expect_event(
         &mut a.events,
         connected_event("zzz", "raw-silent", Scope::Devices),
@@ -619,6 +694,34 @@ async fn silent_peer_is_hung_up_after_idle_timeout() {
     .await;
     // The client socket stays open until the test returns; dropping it
     // earlier would let the server see a clean close instead of silence.
+}
+
+/// A peer that went to sleep takes nothing in, and the entries waiting for it do not keep it
+/// connected past the idle deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_peer_is_hung_up_while_entries_wait_for_it() {
+    let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
+    a.manager
+        .set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
+
+    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
+    raw_handshake(&mut client, "zzz", "raw-asleep", "devices")
+        .await
+        .expect("handshake");
+    expect_event(
+        &mut a.events,
+        connected_event("zzz", "raw-asleep", Scope::Devices),
+    )
+    .await;
+
+    // The client reads none of these 16 MiB, more than the network buffers hold.
+    // The pauses let each entry be sent before newer ones push it out of the history.
+    for _ in 0..16 {
+        let text = "x".repeat(ClipEntry::max_text_bytes(&a.device));
+        a.doc.add_entry(&a.device, text).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    expect_event(&mut a.events, disconnected_event("zzz", Scope::Devices)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -651,12 +754,12 @@ async fn room_syncs_between_strangers_without_touching_devices() {
 
     let a_room = a.docs.get(&room).expect("join created the room doc");
     let b_room = b.docs.get(&room).expect("join created the room doc");
-    a_room.add_entry(&a.device, "from a".into());
+    a_room.add_entry(&a.device, "from a".into()).unwrap();
     wait_for("room entry from a to reach b", || {
         b_room.entries().iter().any(|e| e.text == "from a")
     })
     .await;
-    b_room.add_entry(&b.device, "from b".into());
+    b_room.add_entry(&b.device, "from b".into()).unwrap();
     wait_for("room entry from b to reach a", || {
         a_room.entries().iter().any(|e| e.text == "from b")
     })
@@ -665,8 +768,8 @@ async fn room_syncs_between_strangers_without_touching_devices() {
     // The personal scope stays untouched: no connection, no entries.
     assert!(a.manager.connected(&Scope::Devices).is_empty());
     assert!(b.manager.connected(&Scope::Devices).is_empty());
-    assert_eq!(a.doc.entries(), Vec::<ClipEntry>::new());
-    assert_eq!(b.doc.entries(), Vec::<ClipEntry>::new());
+    assert_eq!(texts(&a.doc), Vec::<String>::new());
+    assert_eq!(texts(&b.doc), Vec::<String>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -677,12 +780,12 @@ async fn unjoined_room_hello_is_refused_even_for_allowed_device() {
     let mut client = raw_connect(a.addr).await.expect("connect to test stack");
     raw_send(&mut client, hello_frame("zzz", "raw-room", "room:attic")).await;
     // The server sends its HELLO before validating ours, then closes without
-    // any document frame.
+    // accepting.
     let hello = raw_recv(&mut client).await.expect("server HELLO");
     assert_eq!(hello[0], TAG_HELLO);
     assert!(
         raw_recv(&mut client).await.is_none(),
-        "an un-joined room HELLO must be closed without document frames"
+        "an un-joined room HELLO must be closed without ACCEPT"
     );
 
     assert_eq!(
@@ -732,7 +835,7 @@ async fn leave_room_hangs_up_and_stops_room_sync() {
     // A keeps the room open and adds an entry. A's dialer keeps retrying and
     // B's doc object still exists (the app removes it separately), but B has
     // left, so nothing may arrive.
-    a_room.add_entry(&a.device, "after leave".into());
+    a_room.add_entry(&a.device, "after leave".into()).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(
         b_room.entries().is_empty(),
@@ -784,13 +887,13 @@ async fn devices_and_room_connections_coexist_without_cross_bleed() {
     let a_room = a.docs.get(&room).unwrap();
     let b_room = b.docs.get(&room).unwrap();
 
-    a.doc.add_entry(&a.device, "personal".into());
+    a.doc.add_entry(&a.device, "personal".into()).unwrap();
     wait_for("devices entry to reach b's devices doc", || {
         b.doc.entries().iter().any(|e| e.text == "personal")
     })
     .await;
 
-    a_room.add_entry(&a.device, "shared".into());
+    a_room.add_entry(&a.device, "shared".into()).unwrap();
     wait_for("room entry to reach b's room doc", || {
         b_room.entries().iter().any(|e| e.text == "shared")
     })
@@ -822,18 +925,11 @@ async fn takeover_is_keyed_per_device_and_scope() {
     raw_handshake(&mut devices_client, "zzz", "raw-devices", "devices")
         .await
         .expect("handshake");
-    raw_send(
-        &mut devices_client,
-        tagged(TAG_SYNC_STEP_1, &ClipDoc::new().state_vector()),
-    )
-    .await;
     expect_event(
         &mut a.events,
         connected_event("zzz", "raw-devices", Scope::Devices),
     )
     .await;
-    let reply = raw_recv(&mut devices_client).await.expect("SYNC_STEP_2");
-    assert_eq!(reply[0], TAG_SYNC_STEP_2);
 
     // A room-scope connection for the same device id must coexist with the
     // devices one, not displace it.
@@ -841,18 +937,11 @@ async fn takeover_is_keyed_per_device_and_scope() {
     raw_handshake(&mut room_client1, "zzz", "raw-room-1", "room:attic")
         .await
         .expect("handshake");
-    raw_send(
-        &mut room_client1,
-        tagged(TAG_SYNC_STEP_1, &ClipDoc::new().state_vector()),
-    )
-    .await;
     expect_event(
         &mut a.events,
         connected_event("zzz", "raw-room-1", room.clone()),
     )
     .await;
-    let reply = raw_recv(&mut room_client1).await.expect("SYNC_STEP_2");
-    assert_eq!(reply[0], TAG_SYNC_STEP_2);
     assert_eq!(
         a.manager.connected(&Scope::Devices),
         HashSet::from(["zzz".to_string()])
@@ -873,39 +962,19 @@ async fn takeover_is_keyed_per_device_and_scope() {
         "the displaced room connection must be closed by the server"
     );
 
-    // The devices connection survived the room takeover: updates still flow.
-    a.doc.add_entry(&a.device, "devices entry".into());
-    let update = raw_recv(&mut devices_client)
+    // The devices connection survived the room takeover: entries still flow.
+    a.doc.add_entry(&a.device, "devices entry".into()).unwrap();
+    let entry = raw_recv_entry(&mut devices_client)
         .await
-        .expect("UPDATE on the devices connection");
-    assert_eq!(update[0], TAG_UPDATE);
-    let devices_replica = ClipDoc::new();
-    devices_replica
-        .apply_update(&update[1..], Some("aaa"))
-        .unwrap();
-    assert!(
-        devices_replica
-            .entries()
-            .iter()
-            .any(|e| e.text == "devices entry")
-    );
+        .expect("ENTRY on the devices connection");
+    assert_eq!(entry.text, "devices entry");
 
-    // ...and room updates land on the surviving room connection.
-    a_room.add_entry(&a.device, "room entry".into());
-    let update = raw_recv(&mut room_client2)
+    // ...and room entries land on the surviving room connection.
+    a_room.add_entry(&a.device, "room entry".into()).unwrap();
+    let entry = raw_recv_entry(&mut room_client2)
         .await
-        .expect("UPDATE on the room connection");
-    assert_eq!(update[0], TAG_UPDATE);
-    let room_replica = ClipDoc::new();
-    room_replica
-        .apply_update(&update[1..], Some("aaa"))
-        .unwrap();
-    assert!(
-        room_replica
-            .entries()
-            .iter()
-            .any(|e| e.text == "room entry")
-    );
+        .expect("ENTRY on the room connection");
+    assert_eq!(entry.text, "room entry");
 
     assert_eq!(
         a.manager.connected(&Scope::Devices),
@@ -963,4 +1032,298 @@ async fn joining_after_discovery_dials_known_peers() {
             && b.manager.connected(&room) == HashSet::from(["aaa".to_string()])
     })
     .await;
+}
+
+/// A history as large as one gets reaches a peer, and so does a small copy after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_history_reaches_a_peer_and_later_copies_follow() {
+    let a = trusting_stack("aaa").await.expect("test stack");
+    let b = trusting_stack("bbb").await.expect("test stack");
+    for i in 0..12 {
+        let text = format!("{i}:{}", "x".repeat(900 * 1024));
+        a.doc.add_entry(&a.device, text).unwrap();
+    }
+    a.doc
+        .add_entry(&a.device, "newest of the large history".into())
+        .unwrap();
+    assert!(
+        bytes(&a.doc) >= MAX_HISTORY_BYTES,
+        "the test needs a large history"
+    );
+    connect_mutually(&a, &b);
+
+    wait_for("the large history to reach b", || {
+        a.doc.entries() == b.doc.entries()
+    })
+    .await;
+    assert!(has(&b.doc, "newest of the large history"));
+
+    a.doc
+        .add_entry(&a.device, "small copy afterwards".into())
+        .unwrap();
+    wait_for("a later small copy to reach b", || {
+        has(&b.doc, "small copy afterwards")
+    })
+    .await;
+}
+
+/// Two devices that each hold a full history for the other exchange them at once, and end
+/// up with the same one.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_histories_cross_in_both_directions() {
+    let a = trusting_stack("aaa").await.expect("test stack");
+    let b = trusting_stack("bbb").await.expect("test stack");
+    for i in 0..8 {
+        for stack in [&a, &b] {
+            let text = format!("{}{i}:{}", stack.device.id, "x".repeat(900 * 1024));
+            stack.doc.add_entry(&stack.device, text).unwrap();
+        }
+    }
+    a.doc.add_entry(&a.device, "newest of a".into()).unwrap();
+    b.doc.add_entry(&b.device, "newest of b".into()).unwrap();
+    connect_mutually(&a, &b);
+
+    wait_for("both devices to keep the same history", || {
+        a.doc.entries() == b.doc.entries() && has(&a.doc, "newest of b")
+    })
+    .await;
+    assert!(has(&b.doc, "newest of a"));
+    assert!(bytes(&a.doc) < MAX_HISTORY_BYTES + MAX_ENTRY_BYTES);
+}
+
+/// Three devices in a line, where the outer two never talk to each other and each filled
+/// its history before they met, end up with the same history through the middle one.
+#[tokio::test(flavor = "multi_thread")]
+async fn line_of_devices_converges_through_the_middle() {
+    let a = stack("aaa", &["bbb"]).await.expect("test stack");
+    let b = stack("bbb", &["aaa", "ccc"]).await.expect("test stack");
+    let c = stack("ccc", &["bbb"]).await.expect("test stack");
+    for i in 0..150 {
+        a.doc.add_entry(&a.device, format!("a{i}")).unwrap();
+        c.doc.add_entry(&c.device, format!("c{i}")).unwrap();
+    }
+    connect_mutually(&a, &b);
+    connect_mutually(&b, &c);
+
+    wait_for("all three devices to keep the same history", || {
+        let entries = b.doc.entries();
+        entries.len() == MAX_HISTORY && a.doc.entries() == entries && c.doc.entries() == entries
+    })
+    .await;
+    assert!(has(&a.doc, "c149") && has(&c.doc, "a149"));
+    assert!(
+        a.manager.connected(&Scope::Devices) == HashSet::from(["bbb".to_string()]),
+        "a only ever talks to b"
+    );
+
+    c.doc.add_entry(&c.device, "after they met".into()).unwrap();
+    wait_for("a later copy of c to reach a", || {
+        has(&a.doc, "after they met")
+    })
+    .await;
+    assert_eq!(a.doc.entries(), c.doc.entries());
+}
+
+/// However much a peer sends, the history it leaves behind stays within its bounds.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_cannot_grow_the_history_past_its_bounds() {
+    let a = trusting_stack("aaa").await.expect("test stack");
+    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
+    raw_handshake(&mut client, "zzz", "raw", "devices")
+        .await
+        .expect("handshake");
+
+    // Ten times the size a history keeps, then twice the number of entries.
+    for seq in 1..=40 {
+        let entry = grown_to_the_limit(peer_entry("zzz", seq, format!("large {seq}:")));
+        raw_send(&mut client, entry_frame(&entry)).await;
+    }
+    for seq in 41..=440 {
+        raw_send(
+            &mut client,
+            entry_frame(&peer_entry("zzz", seq, format!("small {seq}"))),
+        )
+        .await;
+    }
+
+    wait_for("the last entry of the peer to arrive", || {
+        has(&a.doc, "small 440")
+    })
+    .await;
+    assert_eq!(a.doc.entries().len(), MAX_HISTORY);
+    assert!(bytes(&a.doc) < MAX_HISTORY_BYTES + MAX_ENTRY_BYTES);
+}
+
+/// Frames no device sends end the connection they came on and change nothing: the history
+/// stays as it was, and a connection to another device keeps working.
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_frames_end_only_the_connection_that_sent_them() {
+    let mut a = trusting_stack("aaa").await.expect("test stack");
+    let mut b = trusting_stack("bbb").await.expect("test stack");
+    connect_mutually(&a, &b);
+    expect_event(
+        &mut a.events,
+        connected_event("bbb", "device-bbb", Scope::Devices),
+    )
+    .await;
+    expect_event(
+        &mut b.events,
+        connected_event("aaa", "device-aaa", Scope::Devices),
+    )
+    .await;
+    a.doc.add_entry(&a.device, "kept".into()).unwrap();
+    wait_for("the first copy to reach b", || has(&b.doc, "kept")).await;
+
+    let too_large = {
+        let mut entry = grown_to_the_limit(peer_entry("zzz", 9, "too large"));
+        entry.text.push('x');
+        entry
+    };
+    let too_large_elsewhere = {
+        let mut entry = peer_entry("zzz", 9, "too large");
+        entry.device_name = "x".repeat(MAX_ENTRY_BYTES);
+        entry
+    };
+    let bad_frames = [
+        ("unknown tag", vec![0x7f, 1, 2]),
+        ("empty frame", Vec::new()),
+        ("second HELLO", hello_frame("zzz", "raw", "devices")),
+        ("ACCEPT with a payload", vec![TAG_ACCEPT, 0]),
+        (
+            "ENTRY that is no JSON",
+            tagged(TAG_ENTRY, b"\xff\xfe not json"),
+        ),
+        (
+            "ENTRY with a field missing",
+            tagged(TAG_ENTRY, br#"{"seq":1,"id":"x","text":"t"}"#),
+        ),
+        ("ENTRY over the size limit", entry_frame(&too_large)),
+        (
+            "ENTRY over the size limit in another field",
+            entry_frame(&too_large_elsewhere),
+        ),
+        (
+            "frame over the frame limit",
+            vec![TAG_ENTRY; MAX_FRAME_BYTES + 1],
+        ),
+    ];
+    for (what, frame) in bad_frames {
+        let mut client = raw_connect(a.addr).await.expect("connect to test stack");
+        raw_handshake(&mut client, "zzz", "raw", "devices")
+            .await
+            .expect("handshake");
+        raw_send(&mut client, frame).await;
+        assert!(
+            raw_closed(&mut client).await,
+            "{what} must end the connection"
+        );
+    }
+
+    // An entry before the peer was accepted in turn.
+    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
+    raw_send(&mut client, hello_frame("zzz", "raw", "devices")).await;
+    raw_send(&mut client, entry_frame(&peer_entry("zzz", 9, "early"))).await;
+    assert!(
+        raw_closed(&mut client).await,
+        "an ENTRY before ACCEPT must end the connection"
+    );
+
+    // Entries far ahead of any history are taken without complaint, but not kept.
+    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
+    raw_handshake(&mut client, "zzz", "raw", "devices")
+        .await
+        .expect("handshake");
+    for i in 0..MAX_HISTORY {
+        let entry = peer_entry("zzz", u64::MAX, format!("far ahead {i}"));
+        raw_send(&mut client, entry_frame(&entry)).await;
+    }
+    raw_send(&mut client, entry_frame(&peer_entry("zzz", 2, "from zzz"))).await;
+    wait_for("the last entry of the peer to arrive", || {
+        has(&a.doc, "from zzz")
+    })
+    .await;
+
+    assert_eq!(texts(&a.doc), ["kept", "from zzz"]);
+    b.doc.add_entry(&b.device, "from b".into()).unwrap();
+    wait_for("a copy of b to reach a", || has(&a.doc, "from b")).await;
+    a.doc.add_entry(&a.device, "from a".into()).unwrap();
+    wait_for("a copy of a to reach b", || has(&b.doc, "from a")).await;
+    assert_eq!(texts(&b.doc), ["kept", "from zzz", "from b", "from a"]);
+    assert_eq!(a.doc.entries(), b.doc.entries());
+    while let Ok(event) = a.events.try_recv() {
+        assert_ne!(
+            event,
+            disconnected_event("bbb", Scope::Devices),
+            "the connection to b must survive"
+        );
+    }
+}
+
+/// A copy is handed to a connected peer as one frame of its own size, however large the
+/// history is.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_copy_is_handed_over_alone() {
+    let a = trusting_stack("aaa").await.expect("test stack");
+    for i in 0..8 {
+        let text = format!("{i}:{}", "x".repeat(900 * 1024));
+        a.doc.add_entry(&a.device, text).unwrap();
+    }
+    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
+    raw_handshake(&mut client, "zzz", "raw", "devices")
+        .await
+        .expect("handshake");
+    for expected in a.doc.entries() {
+        let entry = raw_recv_entry(&mut client).await.expect("ENTRY frame");
+        assert_eq!(entry, *expected);
+    }
+
+    a.doc.add_entry(&a.device, "small copy".into()).unwrap();
+    let frame = raw_recv(&mut client).await.expect("ENTRY frame");
+    assert!(frame.len() < 512, "{} bytes for a small copy", frame.len());
+    assert_eq!(frame[0], TAG_ENTRY);
+    let entry: ClipEntry = serde_json::from_slice(&frame[1..]).unwrap();
+    assert_eq!(entry.text, "small copy");
+
+    let more = tokio::time::timeout(Duration::from_millis(500), raw_recv(&mut client)).await;
+    assert!(more.is_err(), "nothing else may follow: {more:?}");
+}
+
+/// A device that speaks another protocol version is refused before anything is exchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_protocol_versions_are_refused() {
+    let mut a = trusting_stack("aaa").await.expect("test stack");
+    a.doc.add_entry(&a.device, "not for them".into()).unwrap();
+
+    for proto in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+        let mut client = raw_connect(a.addr).await.expect("connect to test stack");
+        raw_send(
+            &mut client,
+            hello_frame_with_proto("zzz", "raw", "devices", proto),
+        )
+        .await;
+        let hello = raw_recv(&mut client).await.expect("server HELLO");
+        assert_eq!(hello[0], TAG_HELLO);
+        assert!(
+            raw_recv(&mut client).await.is_none(),
+            "version {proto} must be closed without ACCEPT or entries"
+        );
+    }
+    if let Ok(event) = a.events.try_recv() {
+        panic!("no events may be emitted for a refused version: {event:?}");
+    }
+}
+
+/// A peer that sends its HELLO and then neither accepts nor hangs up is not kept waiting
+/// for: the connection is closed, and the peer never counts as connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_that_never_accepts_is_hung_up() {
+    let mut a = trusting_stack("aaa").await.expect("test stack");
+    let mut client = raw_connect(a.addr).await.expect("connect to test stack");
+    raw_send(&mut client, hello_frame("zzz", "raw", "devices")).await;
+
+    assert!(raw_closed(&mut client).await);
+    assert!(a.manager.connected(&Scope::Devices).is_empty());
+    if let Ok(event) = a.events.try_recv() {
+        panic!("a peer that never accepted must not be announced: {event:?}");
+    }
 }
