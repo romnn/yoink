@@ -295,6 +295,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let settings = Arc::new(parking_lot::RwLock::new(Settings {
         mode: effective.mode,
         clipboard_available: clipboard.available(),
+        last_copy_too_large: false,
     }));
     let joined_rooms = Arc::new(parking_lot::RwLock::new(
         config.rooms.iter().cloned().collect::<BTreeSet<String>>(),

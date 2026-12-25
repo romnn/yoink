@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use yoink_core::{ClipDoc, ClipEntry, DeviceInfo, DocSet, PROTOCOL_VERSION, Scope};
 use yoink_discovery::PeerInfo;
-use yoink_sync::{SyncEvent, SyncManager, TrustSettings};
+use yoink_sync::{MAX_FRAME_BYTES, SyncEvent, SyncManager, TrustSettings};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -98,7 +98,9 @@ async fn sync_route(
     axum::extract::State(manager): axum::extract::State<Arc<SyncManager>>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> axum::response::Response {
-    ws.on_upgrade(move |socket| async move { manager.handle_inbound(socket).await })
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| async move { manager.handle_inbound(socket).await })
 }
 
 fn peer_info(stack: &Stack) -> PeerInfo {
@@ -182,6 +184,11 @@ async fn expect_events(events: &mut mpsc::Receiver<SyncEvent>, mut expected: Vec
         matches!(arrived, Ok(true)),
         "did not observe all events (timeout or channel closed); still waiting for {expected:?}"
     );
+}
+
+/// A text a little over `size` bytes long that starts with `label`.
+fn long_text(label: impl std::fmt::Display, size: usize) -> String {
+    format!("{label}{}", "x".repeat(size))
 }
 
 fn connect_mutually(a: &Stack, b: &Stack) {
@@ -293,13 +300,13 @@ async fn mutual_allow_connects_once_and_syncs_both_ways() {
     })
     .await;
 
-    a.doc.add_entry(&a.device, "from a".into());
+    a.doc.add_entry(&a.device, "from a".into()).unwrap();
     wait_for("entry from a to reach b", || {
         b.doc.entries().iter().any(|e| e.text == "from a")
     })
     .await;
 
-    b.doc.add_entry(&b.device, "from b".into());
+    b.doc.add_entry(&b.device, "from b".into()).unwrap();
     wait_for("entry from b to reach a", || {
         a.doc.entries().iter().any(|e| e.text == "from b")
     })
@@ -309,13 +316,33 @@ async fn mutual_allow_connects_once_and_syncs_both_ways() {
     assert_eq!(b.manager.connected(&Scope::Devices).len(), 1);
 }
 
+/// A device that joins late gets the whole history, however large its entries are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_of_large_entries_reaches_a_new_device() {
+    let a = trusting_stack("aaa").await.expect("test stack");
+    let b = trusting_stack("bbb").await.expect("test stack");
+    for i in 0..60 {
+        a.doc.add_entry(&a.device, long_text(i, 150_000)).unwrap();
+    }
+    connect_mutually(&a, &b);
+
+    wait_for("the history to reach b", || {
+        !b.doc.entries().is_empty() && b.doc.entries() == a.doc.entries()
+    })
+    .await;
+    assert_eq!(
+        b.doc.latest().map(|entry| entry.text),
+        Some(long_text(59, 150_000))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn one_sided_allow_is_refused() {
     let mut a = stack("aaa", &["bbb"]).await.expect("test stack");
     let mut b = stack("bbb", &[]).await.expect("test stack");
     connect_mutually(&a, &b);
 
-    a.doc.add_entry(&a.device, "secret".into());
+    a.doc.add_entry(&a.device, "secret".into()).unwrap();
 
     // Give A's dialer ample time for several (refused) attempts.
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -353,7 +380,9 @@ async fn default_trust_model_connects_without_pairing() {
     )
     .await;
 
-    b.doc.add_entry(&b.device, "no pairing needed".into());
+    b.doc
+        .add_entry(&b.device, "no pairing needed".into())
+        .unwrap();
     wait_for("entry reaches a without any pairing", || {
         a.doc
             .entries()
@@ -375,7 +404,7 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
         .expect("test stack");
     connect_mutually(&a, &b);
 
-    a.doc.add_entry(&a.device, "blocked secret".into());
+    a.doc.add_entry(&a.device, "blocked secret".into()).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
     assert!(!b.manager.is_trusted("aaa"));
@@ -401,7 +430,7 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
     )
     .await;
 
-    a.doc.add_entry(&a.device, "after unblock".into());
+    a.doc.add_entry(&a.device, "after unblock".into()).unwrap();
     wait_for("entry reaches b after unblock", || {
         b.doc.entries().iter().any(|e| e.text == "after unblock")
     })
@@ -463,7 +492,9 @@ async fn dialer_reconnects_after_peer_returns() {
     )
     .await;
 
-    b.doc.add_entry(&b.device, "after reconnect".into());
+    b.doc
+        .add_entry(&b.device, "after reconnect".into())
+        .unwrap();
     wait_for("entry to reach a after reconnect", || {
         a.doc.entries().iter().any(|e| e.text == "after reconnect")
     })
@@ -514,7 +545,9 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
         id: "zzz".into(),
         name: "raw-2".into(),
     };
-    remote.add_entry(&remote_device, "via takeover".into());
+    remote
+        .add_entry(&remote_device, "via takeover".into())
+        .unwrap();
     let diff = remote.diff(&server_sv).unwrap();
     raw_send(&mut client2, tagged(TAG_SYNC_STEP_2, &diff)).await;
 
@@ -535,7 +568,7 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
     }
 
     // Updates keep flowing outward through the surviving connection.
-    a.doc.add_entry(&a.device, "to client".into());
+    a.doc.add_entry(&a.device, "to client".into()).unwrap();
     let update = raw_recv(&mut client2).await.expect("UPDATE frame");
     assert_eq!(update[0], TAG_UPDATE);
     remote.apply_update(&update[1..], Some("aaa")).unwrap();
@@ -584,7 +617,7 @@ async fn keepalive_pings_keep_an_idle_connection_alive() {
         panic!("idle but healthy connection must not flap: {event:?}");
     }
 
-    a.doc.add_entry(&a.device, "still alive".into());
+    a.doc.add_entry(&a.device, "still alive".into()).unwrap();
     wait_for("entry to reach b after idle period", || {
         b.doc.entries().iter().any(|e| e.text == "still alive")
     })
@@ -651,12 +684,12 @@ async fn room_syncs_between_strangers_without_touching_devices() {
 
     let a_room = a.docs.get(&room).expect("join created the room doc");
     let b_room = b.docs.get(&room).expect("join created the room doc");
-    a_room.add_entry(&a.device, "from a".into());
+    a_room.add_entry(&a.device, "from a".into()).unwrap();
     wait_for("room entry from a to reach b", || {
         b_room.entries().iter().any(|e| e.text == "from a")
     })
     .await;
-    b_room.add_entry(&b.device, "from b".into());
+    b_room.add_entry(&b.device, "from b".into()).unwrap();
     wait_for("room entry from b to reach a", || {
         a_room.entries().iter().any(|e| e.text == "from b")
     })
@@ -732,7 +765,7 @@ async fn leave_room_hangs_up_and_stops_room_sync() {
     // A keeps the room open and adds an entry. A's dialer keeps retrying and
     // B's doc object still exists (the app removes it separately), but B has
     // left, so nothing may arrive.
-    a_room.add_entry(&a.device, "after leave".into());
+    a_room.add_entry(&a.device, "after leave".into()).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(
         b_room.entries().is_empty(),
@@ -784,13 +817,13 @@ async fn devices_and_room_connections_coexist_without_cross_bleed() {
     let a_room = a.docs.get(&room).unwrap();
     let b_room = b.docs.get(&room).unwrap();
 
-    a.doc.add_entry(&a.device, "personal".into());
+    a.doc.add_entry(&a.device, "personal".into()).unwrap();
     wait_for("devices entry to reach b's devices doc", || {
         b.doc.entries().iter().any(|e| e.text == "personal")
     })
     .await;
 
-    a_room.add_entry(&a.device, "shared".into());
+    a_room.add_entry(&a.device, "shared".into()).unwrap();
     wait_for("room entry to reach b's room doc", || {
         b_room.entries().iter().any(|e| e.text == "shared")
     })
@@ -874,7 +907,7 @@ async fn takeover_is_keyed_per_device_and_scope() {
     );
 
     // The devices connection survived the room takeover: updates still flow.
-    a.doc.add_entry(&a.device, "devices entry".into());
+    a.doc.add_entry(&a.device, "devices entry".into()).unwrap();
     let update = raw_recv(&mut devices_client)
         .await
         .expect("UPDATE on the devices connection");
@@ -891,7 +924,7 @@ async fn takeover_is_keyed_per_device_and_scope() {
     );
 
     // ...and room updates land on the surviving room connection.
-    a_room.add_entry(&a.device, "room entry".into());
+    a_room.add_entry(&a.device, "room entry".into()).unwrap();
     let update = raw_recv(&mut room_client2)
         .await
         .expect("UPDATE on the room connection");

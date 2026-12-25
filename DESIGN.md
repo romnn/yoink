@@ -52,9 +52,11 @@ The architecture was shaped so rooms are an extension, not a rework:
 
 ## History presentation
 
-The CRDT array keeps a capped in-memory history (200 entries) while the
-process runs — that is what makes sync robust across disconnects during a
-session. The UI presents a flat **Shared** list for devices and rooms. There
+The CRDT array keeps a capped in-memory history (200 entries, 8 MiB encoded)
+while the process runs — that is what makes sync robust across disconnects
+during a session. `ClipDoc` alone enforces both limits, for local entries and
+remote updates alike, and the sync frame limit is derived from the byte limit,
+so a full history always fits into one frame. The UI presents a flat **Shared** list for devices and rooms. There
 is no "current clipboard" card anymore: in manual and auto-share modes,
 entries are things you may copy deliberately; only `mirror` writes received
 entries to the OS clipboard automatically.

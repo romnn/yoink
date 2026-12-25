@@ -336,12 +336,14 @@ impl App {
         // Clipboard capture is hard-wired to the devices scope: the OS
         // clipboard never feeds a room.
         let devices = self.docs.devices();
-        if is_duplicate(&text, &recent_texts(&devices, COPY_DEDUPE_WINDOW)) {
-            return;
-        }
-        // The resulting doc update comes back through our own subscription,
-        // which notifies the UI.
-        devices.add_entry(&self.device, text);
+        let too_large = !is_duplicate(&text, &recent_texts(&devices, COPY_DEDUPE_WINDOW))
+            && devices
+                .add_entry(&self.device, text)
+                .inspect_err(|err| tracing::warn!(error = %err, "not sharing the copied text"))
+                .is_err();
+        // The UI is told here because a refused copy changes no doc.
+        self.settings.write().last_copy_too_large = too_large;
+        self.notify_ui();
     }
 
     fn on_doc_event(&mut self, event: DocEvent) {
@@ -466,8 +468,11 @@ impl App {
                 // (window 1): re-sharing an older text should still create a
                 // new entry, unlike passive clipboard polls.
                 let plan = plan_add_entry(&scope, is_duplicate(&text, &recent_texts(&doc, 1)));
-                if plan.add_to_doc {
-                    doc.add_entry(&self.device, text.clone());
+                if plan.add_to_doc
+                    && let Err(err) = doc.add_entry(&self.device, text.clone())
+                {
+                    tracing::warn!(error = %err, "not adding the entry");
+                    return;
                 }
                 // Mirror the shared entry into the sharing device's own
                 // clipboard so a paste right after "Share" does what users
@@ -781,7 +786,7 @@ mod tests {
             let doc = ClipDoc::new();
             let forwarder = spawn_doc_forwarder(scope.clone(), &doc, events_tx);
 
-            doc.add_entry(&device("d1"), "hello".into());
+            doc.add_entry(&device("d1"), "hello".into()).unwrap();
             match events_rx.recv().await.expect("forwarder is alive") {
                 DocEvent::Update {
                     scope: event_scope,

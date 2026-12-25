@@ -1,4 +1,4 @@
-use crate::{ClipEntry, DeviceInfo, MAX_HISTORY};
+use crate::{ClipEntry, DeviceInfo, MAX_ENTRY_BYTES, MAX_HISTORY, MAX_HISTORY_BYTES};
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -27,12 +27,27 @@ pub enum DocError {
     /// The update decoded but yrs rejected it during integration.
     #[error("failed to apply update: {0}")]
     Apply(#[from] yrs::error::UpdateError),
+    /// The update holds more than [`MAX_HISTORY_BYTES`] of data that pruning old entries
+    /// cannot remove.
+    #[error("update does not fit into the history")]
+    TooLarge,
+}
+
+/// A text is longer than [`MAX_ENTRY_BYTES`], so it was not added to the history.
+#[derive(Debug, Error)]
+#[error("text of {size} bytes is too large to share, the limit is {MAX_ENTRY_BYTES}")]
+pub struct EntryTooLarge {
+    /// Length of the refused text in bytes.
+    pub size: usize,
 }
 
 /// Key the update observer is registered under; it lives as long as the doc.
 const UPDATE_OBSERVER_KEY: &str = "yoink-update-broadcast";
 
 /// Thread-safe wrapper around the shared clipboard yrs document.
+///
+/// The history stays within [`MAX_HISTORY`] entries and [`MAX_HISTORY_BYTES`] encoded bytes
+/// whichever way content enters it.
 ///
 /// All access goes through an internal mutex because yrs transactions demand
 /// exclusive access to the document store (concurrent `transact_mut` calls
@@ -47,6 +62,56 @@ struct DocState {
     entries: ArrayRef,
 }
 
+impl DocState {
+    fn new() -> Self {
+        let doc = Doc::new();
+        let entries = doc.get_or_insert_array("entries");
+        Self { doc, entries }
+    }
+
+    /// Everything a peer that has nothing yet needs, as a single update.
+    fn encode(&self) -> Vec<u8> {
+        self.doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default())
+    }
+
+    fn apply(&self, update: &[u8], origin: Option<&str>) -> Result<(), DocError> {
+        let update = Update::decode_v1(update)?;
+        let mut txn = match origin {
+            Some(origin) => self.doc.transact_mut_with(origin),
+            None => self.doc.transact_mut(),
+        };
+        txn.apply_update(update)?;
+        Ok(())
+    }
+
+    /// Remove the oldest entries until the history is within its limits.
+    ///
+    /// This is a transaction of its own, without an origin: within the one that applied a
+    /// remote update, the deletions would count as the sender's and never be sent back to it.
+    fn prune(&self) {
+        let mut excess_bytes = self.encode().len().saturating_sub(MAX_HISTORY_BYTES);
+        let mut txn = self.doc.transact_mut();
+        let excess_entries = self.entries.len(&txn).saturating_sub(MAX_HISTORY);
+        let mut remove = 0;
+        for entry in self.entries.iter(&txn) {
+            if remove >= excess_entries && excess_bytes == 0 {
+                break;
+            }
+            remove += 1;
+            // yrs keeps a record of a few bytes for a deleted entry, less than the ids and
+            // names that go with the text.
+            let freed_bytes = match entry {
+                Out::Any(any) => ClipEntry::from_any(&any).map_or(0, |entry| entry.text.len()),
+                _ => 0,
+            };
+            excess_bytes = excess_bytes.saturating_sub(freed_bytes);
+        }
+        self.entries.remove_range(&mut txn, 0, remove);
+    }
+}
+
 impl ClipDoc {
     /// Create an empty document with its update observer already wired to the
     /// broadcast channel returned by [`ClipDoc::subscribe`].
@@ -58,8 +123,7 @@ impl ClipDoc {
     /// else can hold one on a doc that has not yet escaped this constructor.
     #[must_use]
     pub fn new() -> Self {
-        let doc = Doc::new();
-        let entries = doc.get_or_insert_array("entries");
+        let state = DocState::new();
         let (updates, _) = broadcast::channel(256);
         let tx = updates.clone();
         // Cannot fail here: registering the observer acquires an exclusive
@@ -69,19 +133,21 @@ impl ClipDoc {
             clippy::expect_used,
             reason = "observer registration only fails when another txn is already held; impossible on a doc still inside its constructor (see the # Panics section)"
         )]
-        doc.observe_update_v1(UPDATE_OBSERVER_KEY, move |txn, event| {
-            let origin = txn
-                .origin()
-                .and_then(|o| std::str::from_utf8(o.as_ref()).ok())
-                .map(str::to_string);
-            let _ = tx.send(DocUpdate {
-                update: event.update.clone(),
-                origin,
-            });
-        })
-        .expect("freshly created doc has no competing transaction");
+        state
+            .doc
+            .observe_update_v1(UPDATE_OBSERVER_KEY, move |txn, event| {
+                let origin = txn
+                    .origin()
+                    .and_then(|o| std::str::from_utf8(o.as_ref()).ok())
+                    .map(str::to_string);
+                let _ = tx.send(DocUpdate {
+                    update: event.update.clone(),
+                    origin,
+                });
+            })
+            .expect("freshly created doc has no competing transaction");
         Self {
-            state: Mutex::new(DocState { doc, entries }),
+            state: Mutex::new(state),
             updates,
         }
     }
@@ -98,18 +164,24 @@ impl ClipDoc {
         Ok(this)
     }
 
-    /// Append a locally produced clipboard entry and prune history beyond
-    /// [`MAX_HISTORY`].
-    pub fn add_entry(&self, device: &DeviceInfo, text: String) -> ClipEntry {
+    /// Append a locally produced clipboard entry, removing the oldest ones it leaves no room
+    /// for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EntryTooLarge`] if `text` is longer than [`MAX_ENTRY_BYTES`]; the history is
+    /// then unchanged.
+    pub fn add_entry(&self, device: &DeviceInfo, text: String) -> Result<ClipEntry, EntryTooLarge> {
+        if text.len() > MAX_ENTRY_BYTES {
+            return Err(EntryTooLarge { size: text.len() });
+        }
         let entry = ClipEntry::new(device, text);
         let state = self.state.lock();
-        let mut txn = state.doc.transact_mut();
-        state.entries.push_back(&mut txn, entry.to_any());
-        let len = state.entries.len(&txn);
-        if len > MAX_HISTORY {
-            state.entries.remove_range(&mut txn, 0, len - MAX_HISTORY);
-        }
-        entry
+        state
+            .entries
+            .push_back(&mut state.doc.transact_mut(), entry.to_any());
+        state.prune();
+        Ok(entry)
     }
 
     /// All entries, oldest first.
@@ -158,29 +230,34 @@ impl ClipDoc {
         Ok(txn.encode_state_as_update_v1(&sv))
     }
 
-    /// Apply a remote update. `origin` should be the sending peer's device id
-    /// so subscribers can avoid echoing the update back to it.
+    /// Apply a remote update, then remove the oldest entries it leaves no room for. `origin`
+    /// should be the sending peer's device id so subscribers can avoid echoing the update back
+    /// to it.
     ///
     /// # Errors
     ///
     /// Returns [`DocError::Decode`] if `update` is not a valid lib0 v1 update,
-    /// or [`DocError::Apply`] if yrs rejects it during integration.
+    /// [`DocError::Apply`] if yrs rejects it during integration, or [`DocError::TooLarge`] if
+    /// the history could not be brought back within its limits. The history is unchanged then.
     pub fn apply_update(&self, update: &[u8], origin: Option<&str>) -> Result<(), DocError> {
-        let parsed = Update::decode_v1(update)?;
         let state = self.state.lock();
-        let mut txn = match origin {
-            Some(origin) => state.doc.transact_mut_with(origin),
-            None => state.doc.transact_mut(),
-        };
-        txn.apply_update(parsed)?;
+        // yrs cannot take an update back, and one can hold data that pruning never reaches, such
+        // as a second array. So a copy shows first whether the result fits.
+        let copy = DocState::new();
+        copy.apply(&state.encode(), None)?;
+        copy.apply(update, None)?;
+        copy.prune();
+        if copy.encode().len() > MAX_HISTORY_BYTES {
+            return Err(DocError::TooLarge);
+        }
+        state.apply(update, origin)?;
+        state.prune();
         Ok(())
     }
 
     /// Full document state as a single update, suitable for persistence.
     pub fn snapshot(&self) -> Vec<u8> {
-        let state = self.state.lock();
-        let txn = state.doc.transact();
-        txn.encode_state_as_update_v1(&StateVector::default())
+        self.state.lock().encode()
     }
 
     /// Subscribe to all committed changes (local and remote). Slow receivers
@@ -219,8 +296,8 @@ mod tests {
     fn add_and_read_entries() {
         let doc = ClipDoc::new();
         let dev = device("d1");
-        doc.add_entry(&dev, "hello".into());
-        doc.add_entry(&dev, "world".into());
+        doc.add_entry(&dev, "hello".into()).unwrap();
+        doc.add_entry(&dev, "world".into()).unwrap();
         let entries = doc.entries();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].text, "hello");
@@ -233,8 +310,8 @@ mod tests {
     fn concurrent_adds_converge() {
         let a = ClipDoc::new();
         let b = ClipDoc::new();
-        a.add_entry(&device("a"), "from a".into());
-        b.add_entry(&device("b"), "from b".into());
+        a.add_entry(&device("a"), "from a".into()).unwrap();
+        b.add_entry(&device("b"), "from b".into()).unwrap();
         sync(&a, &b);
         let ea = a.entries();
         let eb = b.entries();
@@ -247,7 +324,7 @@ mod tests {
         let doc = ClipDoc::new();
         let dev = device("d1");
         for i in 0..(MAX_HISTORY + 50) {
-            doc.add_entry(&dev, format!("entry {i}"));
+            doc.add_entry(&dev, format!("entry {i}")).unwrap();
         }
         let entries = doc.entries();
         assert_eq!(u32::try_from(entries.len()).unwrap(), MAX_HISTORY);
@@ -257,10 +334,106 @@ mod tests {
         );
     }
 
+    /// A text of `size` bytes that starts with `label`, so entries can be told apart.
+    fn text_of(label: &str, size: usize) -> String {
+        label.to_string() + &"x".repeat(size - label.len())
+    }
+
+    fn labels(doc: &ClipDoc) -> Vec<String> {
+        doc.entries()
+            .iter()
+            .map(|entry| entry.text.trim_end_matches('x').to_string())
+            .collect()
+    }
+
+    /// Large entries push out the oldest ones long before the entry count does.
+    #[test]
+    fn history_stays_within_its_encoded_size() {
+        let doc = ClipDoc::new();
+        for i in 0..6 {
+            doc.add_entry(&device("d1"), text_of(&i.to_string(), MAX_ENTRY_BYTES))
+                .unwrap();
+        }
+        assert_eq!(labels(&doc), ["3", "4", "5"]);
+        assert!(doc.snapshot().len() <= MAX_HISTORY_BYTES);
+    }
+
+    #[test]
+    fn a_text_over_the_entry_limit_is_refused() {
+        let doc = ClipDoc::new();
+        doc.add_entry(&device("d1"), "kept".into()).unwrap();
+        let refused = doc
+            .add_entry(&device("d1"), text_of("big", MAX_ENTRY_BYTES + 1))
+            .unwrap_err();
+        assert_eq!(refused.size, MAX_ENTRY_BYTES + 1);
+        assert_eq!(labels(&doc), ["kept"]);
+    }
+
+    /// Two full histories merge into one that is again within the limits, and the deletions
+    /// this takes reach the device the update came from.
+    #[test]
+    fn a_remote_update_is_pruned_and_the_deletions_are_sent_back() {
+        let a = ClipDoc::new();
+        let b = ClipDoc::new();
+        for i in 0..3 {
+            a.add_entry(&device("a"), text_of(&format!("a{i}"), MAX_ENTRY_BYTES))
+                .unwrap();
+            b.add_entry(&device("b"), text_of(&format!("b{i}"), MAX_ENTRY_BYTES))
+                .unwrap();
+        }
+        let mut b_updates = b.subscribe();
+        let diff = a.diff(&b.state_vector()).unwrap();
+        b.apply_update(&diff, Some("a")).unwrap();
+        assert!(b.snapshot().len() <= MAX_HISTORY_BYTES);
+
+        // The update itself is known to `a`.
+        // The deletions carry no origin, so sync forwards them to `a` as well.
+        assert_eq!(b_updates.try_recv().unwrap().origin.as_deref(), Some("a"));
+        assert_eq!(b_updates.try_recv().unwrap().origin, None);
+
+        sync(&a, &b);
+        assert_eq!(a.entries(), b.entries());
+        assert_eq!(a.entries().len(), 3);
+    }
+
+    /// The count limit holds for entries another device adds, too.
+    #[test]
+    fn remote_entries_count_towards_the_limit() {
+        let a = ClipDoc::new();
+        let b = ClipDoc::new();
+        for i in 0..MAX_HISTORY {
+            a.add_entry(&device("a"), format!("a{i}")).unwrap();
+            b.add_entry(&device("b"), format!("b{i}")).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(u32::try_from(b.entries().len()).unwrap(), MAX_HISTORY);
+    }
+
+    /// Data outside the entry list cannot be pruned, so an update full of it must not get in.
+    #[test]
+    fn an_update_that_pruning_cannot_shrink_is_refused() {
+        let doc = ClipDoc::new();
+        doc.add_entry(&device("d1"), "kept".into()).unwrap();
+
+        let other = Doc::new();
+        let hidden = other.get_or_insert_array("something-else");
+        hidden.push_back(&mut other.transact_mut(), text_of("", MAX_HISTORY_BYTES));
+        let update = other
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        let before = doc.snapshot();
+        assert!(matches!(
+            doc.apply_update(&update, Some("peer")),
+            Err(DocError::TooLarge)
+        ));
+        assert_eq!(doc.snapshot(), before);
+    }
+
     #[test]
     fn snapshot_roundtrip() {
         let doc = ClipDoc::new();
-        doc.add_entry(&device("d1"), "persisted".into());
+        doc.add_entry(&device("d1"), "persisted".into()).unwrap();
         let restored = ClipDoc::load(&doc.snapshot()).unwrap();
         assert_eq!(restored.entries(), doc.entries());
     }
@@ -270,12 +443,12 @@ mod tests {
         let doc = ClipDoc::new();
         let mut rx = doc.subscribe();
 
-        doc.add_entry(&device("d1"), "local".into());
+        doc.add_entry(&device("d1"), "local".into()).unwrap();
         let local = rx.try_recv().unwrap();
         assert_eq!(local.origin, None);
 
         let other = ClipDoc::new();
-        other.add_entry(&device("d2"), "remote".into());
+        other.add_entry(&device("d2"), "remote".into()).unwrap();
         let diff = other.diff(&doc.state_vector()).unwrap();
         doc.apply_update(&diff, Some("peer-1")).unwrap();
         let remote = rx.try_recv().unwrap();
@@ -286,9 +459,9 @@ mod tests {
     fn diff_includes_pending_updates() {
         let a = ClipDoc::new();
         let mut updates = a.subscribe();
-        a.add_entry(&device("a"), "first".into());
+        a.add_entry(&device("a"), "first".into()).unwrap();
         let u1 = updates.try_recv().unwrap().update;
-        a.add_entry(&device("a"), "second".into());
+        a.add_entry(&device("a"), "second".into()).unwrap();
         let u2 = updates.try_recv().unwrap().update;
 
         // B receives only the second update; it is parked as pending because
@@ -312,7 +485,7 @@ mod tests {
     fn noop_update_fires_no_event() {
         let a = ClipDoc::new();
         let b = ClipDoc::new();
-        a.add_entry(&device("a"), "once".into());
+        a.add_entry(&device("a"), "once".into()).unwrap();
         let diff = a.diff(&b.state_vector()).unwrap();
         b.apply_update(&diff, Some("a")).unwrap();
 

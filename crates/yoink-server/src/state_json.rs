@@ -25,6 +25,7 @@ struct StateJson<'a> {
 #[derive(Serialize)]
 struct SettingsJson {
     clipboard_available: bool,
+    last_copy_too_large: bool,
     mode: ShareMode,
     require_pairing: bool,
 }
@@ -204,6 +205,7 @@ impl StateSnapshot<'_> {
             scope: self.scope.to_string(),
             settings: SettingsJson {
                 clipboard_available: self.settings.clipboard_available,
+                last_copy_too_large: self.settings.last_copy_too_large,
                 mode: self.settings.mode,
                 require_pairing: self.require_pairing,
             },
@@ -294,6 +296,7 @@ mod tests {
             let settings = Settings {
                 mode: ShareMode::Manual,
                 clipboard_available: false,
+                last_copy_too_large: false,
             };
             StateSnapshot {
                 device: &dev,

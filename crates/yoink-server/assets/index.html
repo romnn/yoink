@@ -429,6 +429,7 @@
     <span class="device-chip" id="device-name" title="This device's name on the network"></span>
     <span class="spacer"></span>
     <span id="clip-warn" class="chip warn" hidden title="yoink can't reach an OS clipboard here; sharing and browser copy still work">clipboard unavailable</span>
+    <span id="copy-warn" class="chip warn" hidden title="The text last copied on this device is too large, so your other devices did not get it">last copy too large to share</span>
     <span class="chip" id="mode-chip" hidden></span>
     <button class="chip neutral remote-btn" id="remote-btn" data-action="open-remote" hidden title="Open this yoink on a phone or another device on your network">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M11 18h2"/></svg>
@@ -446,6 +447,7 @@
       <textarea id="share-text" rows="3"></textarea>
       <div class="share-actions">
         <span class="hint"><kbd>Ctrl/⌘ Enter</kbd> to send &middot; <kbd>/</kbd> to focus</span>
+        <span class="chip warn" id="share-error" role="alert" hidden></span>
         <button class="btn primary" id="share-btn">Share</button>
       </div>
     </div>
@@ -681,6 +683,7 @@ function render() {
   if (!state) return;
   document.getElementById("device-name").textContent = state.device.name;
   document.getElementById("clip-warn").hidden = state.settings.clipboard_available;
+  document.getElementById("copy-warn").hidden = !state.settings.last_copy_too_large;
   const modeChip = document.getElementById("mode-chip");
   const mode = state.settings.mode;
   modeChip.hidden = false;
@@ -751,6 +754,9 @@ function share() {
   const text = shareText.value;
   if (text.trim() === "") return;
   post({ cmd: "add_entry", text, scope: SCOPE_STR }).then((res) => {
+    const error = document.getElementById("share-error");
+    error.hidden = res.ok;
+    error.textContent = res.status === 413 ? "too large to share" : "could not share";
     if (res.ok) {
       shareText.value = "";
       autoGrow();

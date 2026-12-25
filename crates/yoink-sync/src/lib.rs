@@ -100,10 +100,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
-use yoink_core::{ClipDoc, DeviceInfo, DocSet, DocUpdate, Scope, sanitize_room_name};
+use yoink_core::{
+    ClipDoc, DeviceInfo, DocSet, DocUpdate, MAX_HISTORY_BYTES, Scope, sanitize_room_name,
+};
 use yoink_discovery::PeerInfo;
 
 const EVENT_QUEUE: usize = 64;
+
+/// Largest message a peer may send: a full history behind its tag byte.
+///
+/// Whoever accepts a socket for [`SyncManager::handle_inbound`] sets this limit on it.
+/// Nothing a peer sends is trusted before its HELLO, so without a limit a stranger could make
+/// us buffer as much as they like.
+pub const MAX_FRAME_BYTES: usize = 1 + MAX_HISTORY_BYTES;
 
 /// How often a connection sends a WebSocket ping when otherwise idle.
 pub const KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(15);

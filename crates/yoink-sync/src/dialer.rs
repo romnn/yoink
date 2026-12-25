@@ -3,7 +3,7 @@
 
 use crate::connection::ConnectionOutcome;
 use crate::socket::PeerSocket;
-use crate::{ConnKey, DialerHandle, State, SyncManager};
+use crate::{ConnKey, DialerHandle, MAX_FRAME_BYTES, State, SyncManager};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Weak;
 use std::time::Duration;
@@ -17,12 +17,6 @@ use yoink_discovery::PeerInfo;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Cap on inbound message/frame size for dialed sockets, mirroring the limit
-/// the axum side puts on inbound connections: nothing the peer sends is
-/// trusted before HELLO validation, so one giant frame must not be able to
-/// balloon memory. 8 MiB comfortably fits a full clipboard document.
-const MAX_WS_PAYLOAD: usize = 8 * 1024 * 1024;
 
 /// Delay before redialing a peer whose *established* connection just ended,
 /// so a flapping peer is not hammered. Failed attempts (including handshakes
@@ -194,8 +188,8 @@ async fn dial_loop(
 
 async fn try_connect(peer: &PeerInfo) -> Option<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_WS_PAYLOAD))
-        .max_frame_size(Some(MAX_WS_PAYLOAD));
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
     for addr in ordered_addrs(&peer.addrs) {
         let url = format!("ws://{}/sync", SocketAddr::new(addr, peer.port));
         match tokio::time::timeout(

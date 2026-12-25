@@ -9,7 +9,7 @@ mod entry;
 mod mode;
 mod scope;
 
-pub use doc::{ClipDoc, DocError, DocUpdate};
+pub use doc::{ClipDoc, DocError, DocUpdate, EntryTooLarge};
 pub use entry::{ClipEntry, now_ms};
 pub use mode::ShareMode;
 pub use scope::{DocSet, InvalidScope, MAX_ROOM_NAME_LEN, Scope, sanitize_room_name};
@@ -27,6 +27,18 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// Maximum number of clipboard entries kept in the shared history. Older
 /// entries are pruned from the front of the CRDT array.
 pub const MAX_HISTORY: u32 = 200;
+
+/// Most bytes the shared history may take once encoded for a peer.
+///
+/// Older entries are pruned to stay within it, so a full history always fits into one sync
+/// frame.
+/// A deletion reaches every device, so devices with different limits would all end up with
+/// the smallest one.
+pub const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most bytes of text in one entry, well below [`MAX_HISTORY_BYTES`] so that a single large
+/// copy cannot push out the whole history.
+pub const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Identity a peer announces over the wire: who is sending updates and how to
 /// present them in another device's history and device-management UI.

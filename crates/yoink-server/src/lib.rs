@@ -41,8 +41,8 @@
 //! ([`RemoteAuth::Token`]) or without any check ([`RemoteAuth::Open`]); the
 //! `access` module documents the token flow. `/api/remote` hands out the
 //! token, so it stays loopback-only in every mode. Both WebSocket routes cap
-//! message and frame size at 8 MiB so a stranger cannot make us buffer
-//! unbounded frames before that validation.
+//! message and frame size at [`yoink_sync::MAX_FRAME_BYTES`] so a stranger
+//! cannot make us buffer unbounded frames before that validation.
 //!
 //! # State JSON shape
 //!
@@ -50,8 +50,8 @@
 //! {
 //!   "device": {"id": "...", "name": "..."},
 //!   "scope": "devices",
-//!   "settings": {"clipboard_available": true, "mode": "manual",
-//!                "require_pairing": false},
+//!   "settings": {"clipboard_available": true, "last_copy_too_large": false,
+//!                "mode": "manual", "require_pairing": false},
 //!   "peers": [{"id": "...", "name": "...", "online": true,
 //!              "connected": false, "trusted": true}],
 //!   "rooms": {"joined": ["attic"],
@@ -101,6 +101,9 @@ pub struct Settings {
     /// Whether an OS clipboard backend was found at startup; when `false` the
     /// UI hides clipboard-dependent affordances rather than failing silently.
     pub clipboard_available: bool,
+    /// Whether the text last copied on this device was left out of the history for being
+    /// longer than [`yoink_core::MAX_ENTRY_BYTES`].
+    pub last_copy_too_large: bool,
 }
 
 /// A peer as the UI should see it (registry maintained by the app loop).

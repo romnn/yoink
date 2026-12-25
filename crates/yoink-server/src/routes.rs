@@ -8,7 +8,7 @@ use crate::state_json::build_state;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
@@ -16,7 +16,8 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
-use yoink_core::{AppCommand, Scope, sanitize_room_name};
+use yoink_core::{AppCommand, EntryTooLarge, MAX_ENTRY_BYTES, Scope, sanitize_room_name};
+use yoink_sync::MAX_FRAME_BYTES;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 
@@ -30,12 +31,9 @@ const IDIOMORPH_JS: &str = include_str!("../assets/idiomorph.min.js");
 /// route (or a future one — `favicon.ico` is requested by browsers on spec).
 const RESERVED_PATHS: &[&str] = &["api", "ws", "sync", "r", "assets", "favicon.ico"];
 
-/// Cap for incoming WebSocket messages and frames on both upgrade routes.
-/// `/sync` is reachable from the LAN before any handshake validation, so
-/// without a cap a stranger could make us buffer arbitrarily large frames;
-/// 8 MiB comfortably fits a full-history `SYNC_STEP_2` while bounding pre-auth
-/// memory use.
-const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest command body: an entry at its size limit in which JSON writes every character as a
+/// six-byte escape such as `\u0000`, plus the fields around it.
+const MAX_COMMAND_BYTES: usize = 6 * MAX_ENTRY_BYTES + 1024;
 
 pub(crate) fn router(ctx: ServerCtx, access: UiAccess) -> Router {
     let access = Arc::new(access);
@@ -53,7 +51,10 @@ pub(crate) fn router(ctx: ServerCtx, access: UiAccess) -> Router {
         .route("/r/{name}", get(room_page))
         .route("/assets/idiomorph.js", get(idiomorph_js))
         .route("/api/state", get(api_state))
-        .route("/api/command", post(api_command))
+        .route(
+            "/api/command",
+            post(api_command).layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES)),
+        )
         .route("/ws/ui", get(ws_ui))
         // Static segments win over captures in axum's router, so this only
         // sees paths no explicit route claims.
@@ -158,6 +159,12 @@ async fn api_command(
             return (StatusCode::BAD_REQUEST, format!("invalid command: {err}")).into_response();
         }
     };
+    if let AppCommand::AddEntry { text, .. } = &cmd
+        && text.len() > MAX_ENTRY_BYTES
+    {
+        let refusal = EntryTooLarge { size: text.len() };
+        return (StatusCode::PAYLOAD_TOO_LARGE, refusal.to_string()).into_response();
+    }
     if ctx.commands.send(cmd).await.is_err() {
         tracing::error!("app command channel closed; is the app loop gone?");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -182,8 +189,8 @@ async fn ws_ui(
         Ok(scope) => scope,
         Err(rejection) => return rejection.into_response(),
     };
-    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
-        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| ui_socket(socket, ctx, scope))
 }
 
@@ -227,8 +234,8 @@ async fn send_state(
 }
 
 async fn sync(State(ctx): State<ServerCtx>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
-        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move { ctx.sync.handle_inbound(socket).await })
 }
 
@@ -288,6 +295,7 @@ mod tests {
             settings: Arc::new(parking_lot::RwLock::new(Settings {
                 mode: ShareMode::Manual,
                 clipboard_available: true,
+                last_copy_too_large: false,
             })),
             joined_rooms: Arc::new(parking_lot::RwLock::new(BTreeSet::new())),
             commands,
@@ -555,6 +563,18 @@ mod tests {
     }
 
     fn command_request(content_type: Option<&str>, origin: Option<&str>) -> Request<Body> {
+        command_request_with(
+            content_type,
+            origin,
+            r#"{"cmd":"join_room","name":"attic"}"#,
+        )
+    }
+
+    fn command_request_with(
+        content_type: Option<&str>,
+        origin: Option<&str>,
+        body: impl Into<Body>,
+    ) -> Request<Body> {
         let mut builder = Request::builder()
             .method(axum::http::Method::POST)
             .uri("/api/command")
@@ -565,9 +585,7 @@ mod tests {
         if let Some(origin) = origin {
             builder = builder.header(header::ORIGIN, origin);
         }
-        let mut req = builder
-            .body(Body::from(r#"{"cmd":"join_room","name":"attic"}"#))
-            .expect("test request");
+        let mut req = builder.body(body.into()).expect("test request");
         req.extensions_mut()
             .insert(ConnectInfo::<SocketAddr>("127.0.0.1:5000".parse().unwrap()));
         req
@@ -586,6 +604,29 @@ mod tests {
         // The test app has no app loop, so a command that passes every check
         // fails only when it reaches the closed command channel.
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A text up to the entry limit is accepted however long JSON makes it, and a longer one
+    /// is refused with a status the UI can explain.
+    #[tokio::test]
+    async fn only_texts_over_the_entry_limit_are_refused() {
+        for (size, status) in [
+            (MAX_ENTRY_BYTES, StatusCode::SERVICE_UNAVAILABLE),
+            (MAX_ENTRY_BYTES + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let command = AppCommand::AddEntry {
+                // JSON writes this character as six bytes.
+                text: "\u{1}".repeat(size),
+                scope: Scope::Devices,
+            };
+            let body = serde_json::to_vec(&command).unwrap();
+            let (app, _ctx) = test_app();
+            let res = app
+                .oneshot(command_request_with(Some("application/json"), None, body))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status, "{size} bytes");
+        }
     }
 
     /// Any page open in a local browser can send these; none may reach the app loop.
@@ -714,7 +755,10 @@ mod tests {
     #[tokio::test]
     async fn api_state_defaults_to_the_devices_scope() {
         let (app, ctx) = test_app();
-        ctx.docs.devices().add_entry(&ctx.device, "hello".into());
+        ctx.docs
+            .devices()
+            .add_entry(&ctx.device, "hello".into())
+            .unwrap();
         let res = app.oneshot(local_request("/api/state")).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let state = json_body(res).await;
@@ -728,7 +772,8 @@ mod tests {
         let room = Scope::room("attic");
         ctx.docs
             .get_or_create(&room)
-            .add_entry(&ctx.device, "room note".into());
+            .add_entry(&ctx.device, "room note".into())
+            .unwrap();
         ctx.joined_rooms.write().insert("attic".into());
         let res = app
             .oneshot(local_request("/api/state?scope=room:attic"))
