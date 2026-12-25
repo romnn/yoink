@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 arboard = { workspace = true }
-parking_lot = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
@@ -24,5 +23,7 @@ thiserror = { workspace = true }
 clipboard-win = { workspace = true }
 
 [target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+rustix = { workspace = true }
 thiserror = { workspace = true }
+wl-clipboard-rs = { workspace = true }
 x11rb = { workspace = true }

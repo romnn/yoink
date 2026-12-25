@@ -16,7 +16,7 @@ pub(crate) enum Command {
 /// Flips the shared availability flag to false when dropped, so *every* way
 /// out of the worker thread (normal exit, early return, panic unwind) leaves
 /// `ClipboardHandle::available()` truthful.
-struct AvailabilityGuard(Arc<AtomicBool>);
+pub(crate) struct AvailabilityGuard(Arc<AtomicBool>);
 
 impl Drop for AvailabilityGuard {
     fn drop(&mut self) {
@@ -26,7 +26,8 @@ impl Drop for AvailabilityGuard {
 
 /// Body of the dedicated clipboard thread. The `arboard::Clipboard` is
 /// created and used exclusively here because it is not usable across threads
-/// on every platform.
+/// on every platform. Where a Wayland compositor lets programs watch the
+/// clipboard, [`crate::wayland`] takes over instead.
 ///
 /// `init_tx` reports whether the OS clipboard could be opened; `spawn` blocks
 /// on it so `available()` is answerable immediately. `available` is the live
@@ -39,7 +40,15 @@ pub(crate) fn run(
     poll_interval: Duration,
     available: &Arc<AtomicBool>,
 ) {
-    let _guard = AvailabilityGuard(available.clone());
+    let guard = AvailabilityGuard(available.clone());
+    #[cfg(not(any(target_os = "macos", windows)))]
+    if let Some(watcher) = crate::wayland::watcher() {
+        available.store(true, Ordering::Relaxed);
+        let _ = init_tx.send(true);
+        crate::wayland::run(watcher, cmd_rx, event_tx, guard);
+        return;
+    }
+    let _guard = guard;
     let mut clipboard = match arboard::Clipboard::new() {
         Ok(clipboard) => {
             available.store(true, Ordering::Relaxed);
@@ -116,6 +125,11 @@ fn poll(
         tracing::debug!("not capturing a copy that is confidential or already gone");
         return;
     }
+    deliver(event_tx, event);
+}
+
+/// Hands a copy to the app.
+pub(crate) fn deliver(event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>, event: ClipboardEvent) {
     match event_tx.try_send(event) {
         // Delivered, or the receiver is gone (app shutting down) and we keep
         // serving set_text quietly — both are nothing to do here.

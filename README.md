@@ -143,6 +143,9 @@ flow locally.
   is never captured. To share it, paste it into the UI.
 - Clipboard watching polls every 400 ms in `auto-share` and `mirror` modes,
   so a copy can take up to half a second to appear remotely.
+- On Wayland, compositors that let programs watch the clipboard, such as KDE,
+  Sway and Hyprland, tell yoink of each copy at once. On others yoink goes
+  through Xwayland.
 - State lives in your platform config dir (`~/.config/yoink` on Linux):
   `config.toml` (device id, name, paired devices, blocked devices, and joined
   rooms). Clipboard history is not persisted.

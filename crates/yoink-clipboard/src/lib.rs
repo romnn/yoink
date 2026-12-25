@@ -2,10 +2,13 @@
 //!
 //! A dedicated OS thread owns the `arboard::Clipboard` (it is not usable
 //! across threads on every platform) and polls for text changes. Writes are
-//! funneled to the same thread through a channel.
+//! funneled to the same thread through a channel. On Wayland, the compositor
+//! announces copies, so nothing is polled there.
 
 mod confidential;
 mod state;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod wayland;
 mod worker;
 
 use std::sync::Arc;
@@ -33,8 +36,8 @@ pub enum ClipboardEvent {
 /// Handle to the clipboard worker thread.
 ///
 /// Implementation notes:
-/// - Poll `get_text()` every `poll_interval`; emit `Copied` only when the
-///   text differs from the last observed value.
+/// - Poll `get_text()` every `poll_interval`, except on Wayland; emit `Copied`
+///   only when the text differs from the last observed value.
 /// - Suppression: `set_text` records what it wrote; the watcher must NOT
 ///   emit a `Copied` event for text the handle itself just wrote, otherwise
 ///   applying a remote entry would loop it straight back into the doc.
