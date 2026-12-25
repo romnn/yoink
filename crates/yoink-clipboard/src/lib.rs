@@ -4,6 +4,7 @@
 //! across threads on every platform) and polls for text changes. Writes are
 //! funneled to the same thread through a channel.
 
+mod confidential;
 mod state;
 mod worker;
 
@@ -24,6 +25,8 @@ const EVENT_CHANNEL_CAPACITY: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardEvent {
     /// The user copied new text into the OS clipboard.
+    ///
+    /// Never emitted for text the app it came from marked as confidential.
     Copied(String),
 }
 

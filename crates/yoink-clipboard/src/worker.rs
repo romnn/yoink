@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::ClipboardEvent;
+use crate::confidential::is_confidential;
 use crate::state::WatchState;
 
 pub(crate) enum Command {
@@ -106,6 +107,15 @@ fn poll(
     let Some(event) = state.observe(text) else {
         return;
     };
+    // The markers come from a second look at the clipboard, so they belong to this text only if
+    // it is still there afterwards.
+    // An app that offers a password for a single paste, for example, is gone by then.
+    // Whatever replaced the text is a new copy to the next poll.
+    let ClipboardEvent::Copied(text) = &event;
+    if is_confidential() || clipboard.get_text().ok().as_ref() != Some(text) {
+        tracing::debug!("not capturing a copy that is confidential or already gone");
+        return;
+    }
     match event_tx.try_send(event) {
         // Delivered, or the receiver is gone (app shutting down) and we keep
         // serving set_text quietly — both are nothing to do here.

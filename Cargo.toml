@@ -55,6 +55,7 @@ anyhow = "1.0.102"
 arboard = "3.6.1"
 axum = { version = "0.8.9", features = ["ws"] }
 clap = { version = "4.6.1", features = ["derive"] }
+clipboard-win = "5.5.0"
 directories = "6.0.0"
 futures-util = "0.3.32"
 gethostname = "1.1.0"
@@ -62,6 +63,7 @@ getrandom = "0.4.2"
 if-addrs = "0.15.0"
 mdns-sd = "0.22.1"
 mimalloc = "0.1.52"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
 open = "5.3.5"
 parking_lot = "0.12.5"
 # Only the SVG and terminal renderers; the default `image` feature pulls in a
@@ -80,6 +82,7 @@ toml = "1.1.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.23.3", features = ["v4", "serde"] }
+x11rb = "0.13.2"
 # The `sync` feature swaps yrs' Rc-based internals for Arc so Doc and
 # Subscription are Send + Sync — required everywhere ClipDoc crosses task
 # boundaries (sync manager, axum state, app loop spawns).
