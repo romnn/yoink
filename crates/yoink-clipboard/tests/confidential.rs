@@ -85,6 +85,7 @@ async fn only_ordinary_copies_of_others_are_captured() {
     );
 
     handle.set_text("from another device".to_owned());
+    handle.set_text("from a third device".to_owned());
     tokio::time::sleep(SETTLE).await;
     other.copy("a second copy", false).unwrap();
     assert_eq!(next_copy(&mut events).await, Some(copied("a second copy")));

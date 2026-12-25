@@ -1962,7 +1962,7 @@ dependencies = [
  "arboard",
  "clipboard-win",
  "objc2-app-kit",
- "parking_lot",
+ "rustix",
  "thiserror",
  "tokio",
  "tracing",

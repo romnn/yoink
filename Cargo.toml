@@ -70,6 +70,7 @@ parking_lot = "0.12.5"
 # Only the SVG and terminal renderers; the default `image` feature pulls in a
 # whole image codec stack.
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+rustix = { version = "1.1.6", features = ["event"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 # The version tokio already pulls in; used directly only for IPV6_V6ONLY,

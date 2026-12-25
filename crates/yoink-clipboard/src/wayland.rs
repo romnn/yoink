@@ -4,11 +4,12 @@
 //! confidential copy is known before any of its text is read, and nothing has to be polled.
 
 use std::io;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::os::fd::AsFd;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
-use wl_clipboard_rs::copy::{self, MimeType, Source};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use wl_clipboard_rs::copy::{self, MimeSource, MimeType, Source};
 use wl_clipboard_rs::paste::Seat;
 use wl_clipboard_rs::utils::PASSWORD_MANAGER_HINT_MIME_TYPE;
 use wl_clipboard_rs::watch::{ClipboardEvent as Selection, ClipboardType, Watcher};
@@ -16,6 +17,10 @@ use wl_clipboard_rs::watch::{ClipboardEvent as Selection, ClipboardType, Watcher
 use crate::ClipboardEvent;
 use crate::state::WatchState;
 use crate::worker::{AvailabilityGuard, Command, deliver};
+
+/// The format that marks what yoink itself wrote, so that the watcher can tell it from a copy
+/// whatever else happens to the clipboard in between.
+const OWN_FORMAT: &str = "application/x-yoink";
 
 /// The formats of plain text, the ones that name its encoding first.
 const TEXT_FORMATS: [&str; 5] = [
@@ -46,22 +51,25 @@ pub(crate) fn run(
     event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>,
     availability: AvailabilityGuard,
 ) {
-    let state = Mutex::new(WatchState::new());
     let stop = watcher.cancel_handle();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let _availability = availability;
-            watch(watcher, &state, event_tx);
+            watch(watcher, event_tx);
         });
         while let Ok(Command::SetText(text)) = cmd_rx.recv() {
-            let source = Source::Bytes(text.as_bytes().into());
-            // The watcher may see the write before it is recorded, so it waits for the lock.
-            let mut state = state.lock();
-            match copy::Options::new().copy(source, MimeType::Text) {
-                Ok(()) => state.record_set(text),
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to write text to the Wayland clipboard");
-                }
+            let formats = vec![
+                MimeSource {
+                    source: Source::Bytes(text.into_bytes().into()),
+                    mime_type: MimeType::Text,
+                },
+                MimeSource {
+                    source: Source::Bytes(Box::default()),
+                    mime_type: MimeType::Specific(OWN_FORMAT.to_owned()),
+                },
+            ];
+            if let Err(err) = copy::Options::new().copy_multi(formats) {
+                tracing::warn!(error = %err, "failed to write text to the Wayland clipboard");
             }
         }
         stop.cancel();
@@ -69,16 +77,13 @@ pub(crate) fn run(
 }
 
 /// Reports each copy until the watcher is cancelled or the compositor goes away.
-fn watch(
-    mut watcher: Watcher,
-    state: &Mutex<WatchState>,
-    event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>,
-) {
-    // The first event is what was copied before the watcher started, which is not shared.
+fn watch(mut watcher: Watcher, event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>) {
+    let mut state = WatchState::new();
+    // The compositor starts with an event for what was copied before, which is not shared.
     let mut copied_before = true;
     loop {
-        let text = match watcher.next_event() {
-            Ok(Some(selection)) => text_of(selection),
+        let contents = match watcher.next_event() {
+            Ok(Some(selection)) => read(selection),
             Ok(None) => return,
             Err(err) => {
                 tracing::warn!(error = %err, "lost the Wayland clipboard; copies are no longer captured");
@@ -86,11 +91,10 @@ fn watch(
             }
         };
         let before = std::mem::take(&mut copied_before);
-        let Some(text) = text else {
+        let Some(Contents { text, own }) = contents else {
             continue;
         };
-        let mut state = state.lock();
-        if before {
+        if before || own {
             state.seed(text);
         } else if let Some(event) = state.observe(text) {
             deliver(event_tx, event);
@@ -98,8 +102,15 @@ fn watch(
     }
 }
 
+/// The text on the clipboard.
+struct Contents {
+    text: String,
+    /// Whether yoink wrote it.
+    own: bool,
+}
+
 /// Reads the plain text of a selection, or returns `None` when there is none to share.
-fn text_of(selection: Selection<'_>) -> Option<String> {
+fn read(selection: Selection<'_>) -> Option<Contents> {
     let Selection::Changed {
         mime_types,
         mut offer,
@@ -121,30 +132,38 @@ fn text_of(selection: Selection<'_>) -> Option<String> {
     let bytes = read_to_end(pipe)
         .inspect_err(|err| tracing::warn!(error = %err, "failed to read the copied text"))
         .ok()?;
-    String::from_utf8(bytes)
+    let text = String::from_utf8(bytes)
         .inspect_err(|err| tracing::warn!(error = %err, "the copied text is not UTF-8"))
-        .ok()
+        .ok()?;
+    // An offer that a newer copy has replaced hands over nothing.
+    (!text.is_empty()).then(|| Contents {
+        text,
+        own: offers(OWN_FORMAT),
+    })
 }
 
 /// Reads `pipe` to its end, for at most [`READ_TIMEOUT`].
 ///
 /// The app at the other end may never close it, for example while it is suspended.
-fn read_to_end(mut pipe: impl io::Read + Send + 'static) -> io::Result<Vec<u8>> {
-    let (done, read) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("yoink-paste".to_owned())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
-            // The receiver is gone once the time is up.
-            done.send(result).ok();
+fn read_to_end(mut pipe: impl io::Read + AsFd) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let timeout = Timespec::try_from(left).map_err(io::Error::other)?;
+        let readable = rustix::io::retry_on_intr(|| {
+            poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&timeout))
         })?;
-    read.recv_timeout(READ_TIMEOUT).unwrap_or_else(|err| {
-        Err(match err {
-            RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
-            RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
-        })
-    })
+        if readable == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Does not block, as the pipe has something to read or has ended.
+        match pipe.read(&mut chunk)? {
+            0 => return Ok(bytes),
+            length => bytes.extend(chunk.iter().take(length)),
+        }
+    }
 }
 
 #[cfg(test)]
