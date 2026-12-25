@@ -316,8 +316,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     let url = format!("http://localhost:{port}");
     banner::print(&url, &device, &ui_access, !args.no_qr);
+    // Detached because `xdg-open` returns only when the browser exits on desktops it has no
+    // handler for, and the app loop below has not started yet.
     if !args.no_open
-        && let Err(err) = open::that(&url)
+        && let Err(err) = open::that_detached(&url)
     {
         tracing::warn!(error = %err, "failed to open the web UI in a browser");
     }
