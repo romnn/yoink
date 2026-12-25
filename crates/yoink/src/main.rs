@@ -5,11 +5,10 @@
 //!
 //! 1. Clipboard `Copied(text)` → only in the `auto-share`/`mirror` modes
 //!    (the default `manual` mode never shares what you copy) → skip if `text`
-//!    matches one of the last few history entries (dedupe / echo guard; a
-//!    window of one is not enough when two instances share one OS clipboard)
-//!    → `add_entry` on the *devices* doc. The OS clipboard is hard-wired to
-//!    the devices scope; it never feeds a room. A text too large for an
-//!    entry is not shared, which the UI shows until a later text is.
+//!    is already the newest history entry → `add_entry` on the *devices* doc.
+//!    The OS clipboard is hard-wired to the devices scope; it never feeds a
+//!    room. A text too large for an entry is not shared, which the UI shows
+//!    until a later text is.
 //! 2. Per-scope doc changes (one forwarder task per open scope feeds a
 //!    merged channel) → notify the UI; and in `mirror` mode, if the scope is
 //!    `devices`, the clipboard is reachable and the

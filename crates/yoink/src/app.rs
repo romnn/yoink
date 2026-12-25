@@ -20,26 +20,17 @@ use yoink_sync::{SyncEvent, SyncManager};
 
 use crate::config::Config;
 
-/// How many of the newest history entries a freshly observed clipboard copy
-/// is deduplicated against. Checking only the latest entry is not enough:
-/// two yoink instances on one machine share the OS clipboard, so poll/sync
-/// races can interleave a peer's echoed entry between a copy and its dedupe
-/// check, producing adjacent duplicates. A small window covers the realistic
-/// interleavings without suppressing genuine re-copies of older text.
-pub(crate) const COPY_DEDUPE_WINDOW: usize = 3;
-
 /// Capacity of the merged doc-event channel all per-scope forwarders feed.
 /// A forwarder that finds it full waits, and reports everything that changed
 /// meanwhile as one event.
 pub(crate) const DOC_EVENT_QUEUE: usize = 256;
 
-/// Whether a newly produced text should be skipped because it already
-/// appears among the most recent history entries (`recent`). This is both a
-/// dedupe and an echo guard: without it, applying a remote entry to the
-/// clipboard and then observing that same clipboard content would re-add it
-/// forever.
-pub(crate) fn is_duplicate(text: &str, recent: &[String]) -> bool {
-    recent.iter().any(|recent_text| recent_text == text)
+/// Whether `text` is already the newest entry of `doc`, so that adding it would
+/// change nothing.
+/// A text further back has to become the newest again for other devices to pick
+/// it up.
+pub(crate) fn is_newest(text: &str, doc: &ClipDoc) -> bool {
+    doc.latest().is_some_and(|newest| newest.text == text)
 }
 
 /// Auto-apply freshness window. An entry from a peer's backlog is
@@ -333,7 +324,7 @@ impl App {
         // Clipboard capture is hard-wired to the devices scope: the OS
         // clipboard never feeds a room.
         let devices = self.docs.devices();
-        let redundant = is_duplicate(&text, &recent_texts(&devices, COPY_DEDUPE_WINDOW));
+        let redundant = is_newest(&text, &devices);
         // The doc change of an added entry comes back through our own
         // subscription, which notifies the UI.
         let refused = share(&devices, &self.device, text, redundant);
@@ -463,10 +454,7 @@ impl App {
                     tracing::warn!(%scope, "add_entry for a scope with no open doc; dropping");
                     return;
                 };
-                // Deliberate UI adds only dedupe against the latest entry
-                // (window 1): re-sharing an older text should still create a
-                // new entry, unlike passive clipboard polls.
-                let plan = plan_add_entry(&scope, is_duplicate(&text, &recent_texts(&doc, 1)));
+                let plan = plan_add_entry(&scope, is_newest(&text, &doc));
                 let refused = share(&doc, &self.device, text.clone(), !plan.add_to_doc);
                 if scope.is_devices() {
                     self.report_refusal(refused);
@@ -629,16 +617,6 @@ impl App {
     }
 }
 
-/// Texts of `doc`'s `n` most recent history entries, newest first.
-fn recent_texts(doc: &ClipDoc, n: usize) -> Vec<String> {
-    doc.entries()
-        .into_iter()
-        .rev()
-        .take(n)
-        .map(|entry| entry.text.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,10 +635,6 @@ mod tests {
         }
     }
 
-    fn texts(texts: &[&str]) -> Vec<String> {
-        texts.iter().map(ToString::to_string).collect()
-    }
-
     fn device(id: &str) -> DeviceInfo {
         DeviceInfo {
             id: id.into(),
@@ -668,23 +642,18 @@ mod tests {
         }
     }
 
+    /// Going back to a text copied a moment ago has to reach the other devices again.
     #[test]
-    fn duplicate_within_recent_window_is_skipped() {
-        let recent = texts(&["newest", "middle", "oldest"]);
-        assert!(is_duplicate("newest", &recent));
-        assert!(is_duplicate("middle", &recent));
-        assert!(is_duplicate("oldest", &recent));
-        assert!(!is_duplicate("fresh", &recent));
-        assert!(!is_duplicate("anything", &[]));
-    }
+    fn only_the_newest_text_is_redundant() {
+        let doc = ClipDoc::new();
+        assert!(!is_newest("git status", &doc));
+        for text in ["git status", "cargo test"] {
+            doc.add_entry(&device("d1"), text.into())
+                .expect("a short text fits");
+        }
 
-    #[test]
-    fn duplicate_against_latest_only_ignores_older_entries() {
-        // The AddEntry path dedupes with window 1; an older text must not
-        // count as a duplicate there.
-        let latest_only = texts(&["newest"]);
-        assert!(is_duplicate("newest", &latest_only));
-        assert!(!is_duplicate("middle", &latest_only));
+        assert!(is_newest("cargo test", &doc));
+        assert!(!is_newest("git status", &doc));
     }
 
     #[test]
