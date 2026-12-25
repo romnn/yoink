@@ -1,5 +1,7 @@
 use crate::DeviceInfo;
 use serde::{Deserialize, Serialize};
+use std::hash::{BuildHasher as _, RandomState};
+use std::sync::LazyLock;
 use thiserror::Error;
 
 /// Largest [`ClipEntry::size`] an entry may have.
@@ -15,14 +17,11 @@ pub struct TooLarge;
 /// Entries compare by all of their fields in declaration order, so [`ClipEntry::seq`] decides
 /// first and two entries are equal only when they are the same in full.
 /// That total order is what lets every device keep the same entries of a history.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClipEntry {
     /// Place in the history's order: one more than the newest entry its device held when it
-    /// created this one.
+    /// created this one, but never above that device's clock in milliseconds.
     pub seq: u64,
-    /// Stable per-entry UUID, used to address an entry across peers (e.g. for
-    /// [`crate::AppCommand::CopyEntry`]).
-    pub id: String,
     /// Creation time in unix milliseconds by the creating device's clock.
     /// Only shown and used to judge freshness; [`ClipEntry::seq`] orders the history.
     pub created_at_ms: u64,
@@ -36,8 +35,8 @@ pub struct ClipEntry {
 }
 
 impl ClipEntry {
-    /// Builds an entry at place `seq`, stamped with a fresh UUID, the device's identity and
-    /// the current wall-clock time.
+    /// Builds an entry at place `seq`, stamped with the device's identity and the current
+    /// wall-clock time.
     ///
     /// # Errors
     ///
@@ -45,7 +44,6 @@ impl ClipEntry {
     pub fn new(device: &DeviceInfo, text: String, seq: u64) -> Result<Self, TooLarge> {
         let entry = Self {
             seq,
-            id: uuid::Uuid::new_v4().to_string(),
             created_at_ms: now_ms(),
             device_id: device.id.clone(),
             device_name: device.name.clone(),
@@ -61,15 +59,24 @@ impl ClipEntry {
     /// length of its strings.
     #[must_use]
     pub fn size(&self) -> usize {
-        self.id.len() + self.device_id.len() + self.device_name.len() + self.text.len()
+        self.device_id.len() + self.device_name.len() + self.text.len()
     }
 
     /// The longest text `device` can share, which is what [`MAX_ENTRY_BYTES`] leaves after the
-    /// entry's id and the device's own id and name.
+    /// device's own id and name.
     #[must_use]
     pub fn max_text_bytes(device: &DeviceInfo) -> usize {
-        let id_bytes = uuid::fmt::Hyphenated::LENGTH;
-        MAX_ENTRY_BYTES.saturating_sub(id_bytes + device.id.len() + device.name.len())
+        MAX_ENTRY_BYTES.saturating_sub(device.id.len() + device.name.len())
+    }
+
+    /// Names this entry in the web UI, for as long as this process runs.
+    ///
+    /// Every field counts, and the key is random, so no peer can send an entry that is taken for
+    /// another one.
+    #[must_use]
+    pub fn local_id(&self) -> String {
+        static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        format!("{:016x}", KEY.hash_one(self))
     }
 }
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, watch};
 use yoink_clipboard::{ClipboardEvent, ClipboardHandle};
-use yoink_core::{AppCommand, ClipDoc, DeviceInfo, DocSet, Scope, sanitize_room_name};
+use yoink_core::{AppCommand, ClipDoc, ClipEntry, DeviceInfo, DocSet, Scope, sanitize_room_name};
 use yoink_discovery::{Discovery, DiscoveryEvent, PeerInfo};
 use yoink_server::PeerView;
 use yoink_sync::{SyncEvent, SyncManager};
@@ -60,8 +60,7 @@ pub(crate) struct AutoApplyCheck<'a> {
     pub clipboard_available: bool,
     pub self_device_id: &'a str,
     pub entry_device_id: &'a str,
-    pub entry_id: &'a str,
-    pub last_applied_entry_id: Option<&'a str>,
+    pub already_applied: bool,
     pub entry_created_at_ms: u64,
     pub now_ms: u64,
 }
@@ -76,7 +75,7 @@ impl AutoApplyCheck<'_> {
             && self.clipboard_available
             && fresh
             && self.entry_device_id != self.self_device_id
-            && self.last_applied_entry_id != Some(self.entry_id)
+            && !self.already_applied
     }
 }
 
@@ -263,9 +262,9 @@ pub(crate) struct App {
     pub notify: broadcast::Sender<()>,
     pub config: Config,
     pub config_dir: PathBuf,
-    /// Id of the last remote entry written to the OS clipboard, so a peer
-    /// resending the same state never re-applies it.
-    pub last_applied_entry_id: Option<String>,
+    /// The last remote entry written to the OS clipboard, which is still the
+    /// latest one when an older entry arrives and is not applied again.
+    pub last_applied_entry: Option<Arc<ClipEntry>>,
     pub config_dirty: bool,
     pub config_write: BackgroundWrite,
     /// Sender side of the merged doc channel, kept so `JoinRoom` can wire up
@@ -368,14 +367,13 @@ impl App {
                 clipboard_available: self.clipboard.available(),
                 self_device_id: &self.device.id,
                 entry_device_id: &entry.device_id,
-                entry_id: &entry.id,
-                last_applied_entry_id: self.last_applied_entry_id.as_deref(),
+                already_applied: self.last_applied_entry.as_ref() == Some(&entry),
                 entry_created_at_ms: entry.created_at_ms,
                 now_ms: yoink_core::now_ms(),
             };
             if check.should_apply() {
                 self.clipboard.set_text(entry.text.clone());
-                self.last_applied_entry_id = Some(entry.id.clone());
+                self.last_applied_entry = Some(entry);
             }
         }
         self.notify_ui();
@@ -489,7 +487,11 @@ impl App {
                 };
                 // Copying *out* of a room is a deliberate action and therefore
                 // allowed; only passive capture/auto-apply is devices-only.
-                if let Some(entry) = doc.entries().into_iter().find(|entry| entry.id == id) {
+                if let Some(entry) = doc
+                    .entries()
+                    .into_iter()
+                    .find(|entry| entry.local_id() == id)
+                {
                     self.clipboard.set_text(entry.text.clone());
                 } else {
                     tracing::warn!(%id, %scope, "copy requested for unknown entry");
@@ -649,8 +651,7 @@ mod tests {
             clipboard_available: true,
             self_device_id: "self",
             entry_device_id: "peer",
-            entry_id: "e1",
-            last_applied_entry_id: None,
+            already_applied: false,
             entry_created_at_ms: 1_000_000,
             now_ms: 1_000_000,
         }
@@ -716,15 +717,7 @@ mod tests {
     fn auto_apply_never_reapplies_the_same_entry() {
         assert!(
             !AutoApplyCheck {
-                last_applied_entry_id: Some("e1"),
-                ..base()
-            }
-            .should_apply()
-        );
-        assert!(
-            AutoApplyCheck {
-                entry_id: "e2",
-                last_applied_entry_id: Some("e1"),
+                already_applied: true,
                 ..base()
             }
             .should_apply()

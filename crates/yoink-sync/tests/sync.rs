@@ -7,7 +7,6 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -276,9 +275,6 @@ async fn raw_handshake(
     Some(())
 }
 
-/// Numbers the entries tests make up, so each has its own id.
-static ENTRY_IDS: AtomicU64 = AtomicU64::new(0);
-
 /// An entry as the device `device_id` would have created it at place `seq`.
 fn peer_entry(device_id: &str, seq: u64, text: impl Into<String>) -> ClipEntry {
     let device = DeviceInfo {
@@ -288,7 +284,6 @@ fn peer_entry(device_id: &str, seq: u64, text: impl Into<String>) -> ClipEntry {
     // Built by hand so that tests can also make entries no device would create.
     ClipEntry {
         seq,
-        id: format!("entry-{}", ENTRY_IDS.fetch_add(1, Ordering::Relaxed)),
         created_at_ms: yoink_core::now_ms(),
         device_id: device.id,
         device_name: device.name,
@@ -1039,7 +1034,7 @@ async fn joining_after_discovery_dials_known_peers() {
     .await;
 }
 
-/// A history larger than any single frame reaches a peer, and so does a small copy after it.
+/// A history as large as one gets reaches a peer, and so does a small copy after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_history_reaches_a_peer_and_later_copies_follow() {
     let a = trusting_stack("aaa").await.expect("test stack");
@@ -1052,7 +1047,7 @@ async fn large_history_reaches_a_peer_and_later_copies_follow() {
         .add_entry(&a.device, "newest of the large history".into())
         .unwrap();
     assert!(
-        bytes(&a.doc) > MAX_FRAME_BYTES / 2,
+        bytes(&a.doc) >= MAX_HISTORY_BYTES,
         "the test needs a large history"
     );
     connect_mutually(&a, &b);

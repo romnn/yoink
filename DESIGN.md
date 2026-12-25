@@ -63,9 +63,11 @@ fell out never comes back. Devices only ever hand each other entries: there is
 no way to delete one, and a single entry is at most 1 MiB. That is what makes
 sync robust across disconnects during a session and keeps memory bounded
 whatever a peer sends. A device also does not keep an entry whose `seq` is
-above its own clock in milliseconds: no history gets there by counting its
-entries, and an entry up there would leave no room above it for the ones
-added later. The UI presents a flat **Shared** list for devices and rooms. There
+more than a minute above its own clock in milliseconds: no history gets there
+by counting its entries, and an entry up there would leave no room above it
+for the ones added later. Its own entries never go above its clock, so what a
+peer sent cannot make other devices refuse them. An entry has no id of its own
+on the wire, so none can pose as another. The UI presents a flat **Shared** list for devices and rooms. There
 is no "current clipboard" card anymore: in manual and auto-share modes,
 entries are things you may copy deliberately; only `mirror` writes received
 entries to the OS clipboard automatically.

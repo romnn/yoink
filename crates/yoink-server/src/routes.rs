@@ -172,6 +172,9 @@ fn is_json(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
+/// Largest message taken from a web UI's socket.
+const MAX_UI_MESSAGE_BYTES: usize = 1024;
+
 async fn ws_ui(
     State(ctx): State<ServerCtx>,
     Query(query): Query<ScopeQuery>,
@@ -181,8 +184,9 @@ async fn ws_ui(
         Ok(scope) => scope,
         Err(rejection) => return rejection.into_response(),
     };
-    ws.max_message_size(MAX_FRAME_BYTES)
-        .max_frame_size(MAX_FRAME_BYTES)
+    // The page only listens on this socket.
+    ws.max_message_size(MAX_UI_MESSAGE_BYTES)
+        .max_frame_size(MAX_UI_MESSAGE_BYTES)
         .on_upgrade(move |socket| ui_socket(socket, ctx, scope))
 }
 

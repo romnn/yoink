@@ -9,6 +9,10 @@ const TAG_HELLO: u8 = 0x01;
 const TAG_ACCEPT: u8 = 0x02;
 const TAG_ENTRY: u8 = 0x03;
 
+/// Largest HELLO payload, ample for a room's name and a device's id and name, which are kept for
+/// as long as the device is known.
+const MAX_HELLO_BYTES: usize = 4 * 1024;
+
 /// Handshake payload exchanged as the first frame on every connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Hello {
@@ -42,6 +46,8 @@ pub(crate) enum FrameError {
     Empty,
     #[error("unknown frame tag {0:#04x}")]
     UnknownTag(u8),
+    #[error("HELLO payload larger than {MAX_HELLO_BYTES} bytes")]
+    LongHello,
     #[error("malformed HELLO payload")]
     BadHello(#[source] serde_json::Error),
     #[error("ACCEPT frame with a payload")]
@@ -62,6 +68,7 @@ impl Frame {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
         let (&tag, payload) = bytes.split_first().ok_or(FrameError::Empty)?;
         match tag {
+            TAG_HELLO if payload.len() > MAX_HELLO_BYTES => Err(FrameError::LongHello),
             TAG_HELLO => serde_json::from_slice(payload)
                 .map(Frame::Hello)
                 .map_err(FrameError::BadHello),
@@ -173,11 +180,10 @@ mod tests {
         let label = "\u{1}".repeat(100);
         let worst = ClipEntry {
             seq: u64::MAX,
-            id: label.clone(),
             created_at_ms: u64::MAX,
             device_id: label.clone(),
             device_name: label,
-            text: "\u{1}".repeat(MAX_ENTRY_BYTES - 300),
+            text: "\u{1}".repeat(MAX_ENTRY_BYTES - 200),
         };
         assert_eq!(worst.size(), MAX_ENTRY_BYTES);
 
@@ -205,6 +211,21 @@ mod tests {
         assert!(matches!(
             Frame::decode(&[0x7f, 1, 2]),
             Err(FrameError::UnknownTag(0x7f))
+        ));
+    }
+
+    /// A peer's name is kept while the device is known, so it cannot be as long as a frame.
+    #[test]
+    fn long_hello_is_rejected() {
+        let long = Hello {
+            device_id: "dev-1".into(),
+            device_name: "x".repeat(MAX_HELLO_BYTES),
+            proto: PROTOCOL_VERSION,
+            scope: Scope::Devices,
+        };
+        assert!(matches!(
+            Frame::decode(&hello(&long)),
+            Err(FrameError::LongHello)
         ));
     }
 

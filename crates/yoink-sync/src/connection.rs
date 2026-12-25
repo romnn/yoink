@@ -416,12 +416,8 @@ async fn send_entries(conn: &Registered<'_>, sink: &mut PeerSink) {
             }
         }
         tokio::select! {
-            notified = arrivals.changed() => {
-                // The history is gone: its room was left.
-                if notified.is_err() {
-                    return;
-                }
-            }
+            // Never fails, as the connection itself holds on to the history.
+            Ok(()) = arrivals.changed() => {}
             _ = ping_timer.tick() => {
                 if sink.send_ping().await.is_err() {
                     return;

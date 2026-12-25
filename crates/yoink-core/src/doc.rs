@@ -14,6 +14,7 @@ use crate::entry::now_ms;
 use crate::{ClipEntry, DeviceInfo, MAX_ENTRY_BYTES, TooLarge};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 
 /// Most entries a history keeps.
@@ -24,6 +25,9 @@ pub const MAX_HISTORY: usize = 200;
 /// The entry that reaches it is kept, so a history holds less than this plus
 /// [`MAX_ENTRY_BYTES`].
 pub const MAX_HISTORY_BYTES: usize = 4 * MAX_ENTRY_BYTES;
+
+/// How far the clocks of two devices may be apart, see [`ClipDoc::merge`].
+const MAX_CLOCK_SKEW: Duration = Duration::from_mins(1);
 
 /// The shared history of one scope, safe to use from any thread.
 pub struct ClipDoc {
@@ -96,6 +100,9 @@ impl ClipDoc {
 
     /// Adds `text` as the newest entry, created by `device`.
     ///
+    /// Only an entry that a peer put ahead of this device's clock can still be above it, see
+    /// [`ClipDoc::merge`].
+    ///
     /// # Errors
     ///
     /// Returns [`TooLarge`] when the entry would exceed [`MAX_ENTRY_BYTES`]; the history is
@@ -104,7 +111,8 @@ impl ClipDoc {
         let entry = {
             let mut state = self.state.lock();
             let newest = state.held.last().map_or(0, |held| held.entry.seq);
-            let entry = Arc::new(ClipEntry::new(device, text, newest.saturating_add(1))?);
+            let seq = newest.saturating_add(1).min(now_ms());
+            let entry = Arc::new(ClipEntry::new(device, text, seq)?);
             state.insert(Arc::clone(&entry), None);
             entry
         };
@@ -116,9 +124,11 @@ impl ClipDoc {
     ///
     /// An entry the history already has, or one older than everything it keeps, changes
     /// nothing.
-    /// Neither does an entry whose `seq` is above this device's clock in milliseconds: no
-    /// history gets that far by counting its entries, and keeping it would leave no room above
-    /// it for entries added later.
+    /// Neither does an entry whose `seq` is more than [`MAX_CLOCK_SKEW`] above this device's
+    /// clock in milliseconds: no history gets that far by counting its entries, and keeping it
+    /// would leave no room above it for entries added later.
+    /// Every device keeps its own entries at or below its clock, so its peers take them in as
+    /// long as their clocks agree this well, whatever others have sent it.
     ///
     /// # Errors
     ///
@@ -127,7 +137,8 @@ impl ClipDoc {
         if entry.size() > MAX_ENTRY_BYTES {
             return Err(TooLarge);
         }
-        if entry.seq > now_ms() {
+        let skew = u64::try_from(MAX_CLOCK_SKEW.as_millis()).unwrap_or(u64::MAX);
+        if entry.seq > now_ms().saturating_add(skew) {
             return Ok(());
         }
         let inserted = self.state.lock().insert(Arc::new(entry), Some(source));
@@ -473,15 +484,34 @@ mod tests {
         assert_eq!(doc.latest().unwrap().text, "after");
     }
 
-    /// Two entries that differ only in their text are two entries: every device keeps both
-    /// instead of whichever it saw first.
+    /// A peer that puts an entry as far ahead as it can does not lift this device's own entries
+    /// to a place where others refuse them.
     #[test]
-    fn entries_with_the_same_id_and_different_text_are_both_kept() {
+    fn own_entries_stay_within_the_clock_whatever_a_peer_sent() {
+        let skew = u64::try_from(MAX_CLOCK_SKEW.as_millis()).unwrap();
+        for ahead in [0, skew] {
+            let doc = ClipDoc::new();
+            doc.merge(entry(now_ms() + ahead, "ahead"), 1).unwrap();
+            assert_eq!(texts(&doc), ["ahead"]);
+
+            let own = doc.add_entry(&device("a"), "own".into()).unwrap();
+            assert!(own.seq <= now_ms());
+            assert!(texts(&doc).contains(&"own".to_owned()));
+        }
+    }
+
+    /// Two entries that differ only in their text are two entries: every device keeps both
+    /// instead of whichever it saw first, and the web UI can tell them apart.
+    #[test]
+    fn entries_with_different_text_are_both_kept() {
         let first = entry(3, "one");
         let second = ClipEntry {
             text: "two".into(),
             ..first.clone()
         };
+
+        assert_eq!(first.local_id(), first.clone().local_id());
+        assert_ne!(first.local_id(), second.local_id());
 
         let a = ClipDoc::new();
         a.merge(first.clone(), 1).unwrap();

@@ -17,7 +17,7 @@ struct StateJson<'a> {
     peers: Vec<PeerJson>,
     rooms: RoomsJson,
     members: Vec<MemberJson>,
-    entries: Vec<&'a ClipEntry>,
+    entries: Vec<EntryJson<'a>>,
 }
 
 /// Wire settings shape. Most fields come from [`Settings`], but
@@ -60,6 +60,13 @@ struct MemberJson {
     id: String,
     name: String,
     connected: bool,
+}
+
+#[derive(Serialize)]
+struct EntryJson<'a> {
+    id: String,
+    #[serde(flatten)]
+    entry: &'a ClipEntry,
 }
 
 pub(crate) fn build_state(ctx: &ServerCtx, scope: &Scope) -> serde_json::Value {
@@ -195,12 +202,15 @@ impl StateSnapshot<'_> {
         };
         members.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
 
-        let entries: Vec<&ClipEntry> = self
+        let entries = self
             .entries
             .iter()
             .rev()
             .take(MAX_UI_ENTRIES)
-            .map(Arc::as_ref)
+            .map(|entry| EntryJson {
+                id: entry.local_id(),
+                entry,
+            })
             .collect();
 
         let state = StateJson {
@@ -256,10 +266,9 @@ mod tests {
         }
     }
 
-    fn entry(id: &str, text: &str, created_at_ms: u64) -> Arc<ClipEntry> {
+    fn entry(text: &str, created_at_ms: u64) -> Arc<ClipEntry> {
         Arc::new(ClipEntry {
             seq: created_at_ms,
-            id: id.into(),
             created_at_ms,
             device_id: "dev-self".into(),
             device_name: "my-laptop".into(),
@@ -338,7 +347,7 @@ mod tests {
             explicit: ["p-online".to_string(), "p-ghost".to_string()].into(),
             devices_connected: ["p-online".to_string()].into(),
             scope_connected: ["p-online".to_string()].into(),
-            entries: vec![entry("e1", "older", 1000), entry("e2", "newer", 2000)],
+            entries: vec![entry("older", 1000), entry("newer", 2000)],
             ..Fixture::default()
         }
         .build();
@@ -383,11 +392,11 @@ mod tests {
 
         let entries = state["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["id"], "e2");
+        assert_eq!(entries[0]["id"], entry("newer", 2000).local_id());
         assert_eq!(entries[0]["text"], "newer");
         assert_eq!(entries[0]["device_name"], "my-laptop");
         assert_eq!(entries[0]["created_at_ms"], 2000);
-        assert_eq!(entries[1]["id"], "e1");
+        assert_eq!(entries[1]["text"], "older");
     }
 
     #[test]
@@ -417,9 +426,8 @@ mod tests {
 
     #[test]
     fn entries_are_newest_first_and_capped_at_100() {
-        let entries: Vec<Arc<ClipEntry>> = (0..150)
-            .map(|i| entry(&format!("e{i}"), &format!("text {i}"), i))
-            .collect();
+        let entries: Vec<Arc<ClipEntry>> =
+            (0..150).map(|i| entry(&format!("text {i}"), i)).collect();
         let state = Fixture {
             entries,
             ..Fixture::default()
@@ -427,8 +435,8 @@ mod tests {
         .build();
         let out = state["entries"].as_array().unwrap();
         assert_eq!(out.len(), 100);
-        assert_eq!(out[0]["id"], "e149");
-        assert_eq!(out[99]["id"], "e50");
+        assert_eq!(out[0]["text"], "text 149");
+        assert_eq!(out[99]["text"], "text 50");
         assert_eq!(state["peers"].as_array().unwrap().len(), 0);
     }
 

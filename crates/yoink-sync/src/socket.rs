@@ -1,6 +1,7 @@
 //! Unifies inbound (axum) and outbound (tokio-tungstenite) `WebSockets` behind
 //! one binary-frame interface so the connection logic is role-agnostic.
 
+use axum::body::Bytes;
 use axum::extract::ws;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -17,7 +18,7 @@ pub(crate) struct SocketClosed;
 /// What [`PeerStream::recv`] produced.
 pub(crate) enum Incoming {
     /// A binary protocol frame.
-    Frame(Vec<u8>),
+    Frame(Bytes),
     /// Non-protocol traffic (ping, pong, stray text). Carries no payload, but
     /// proves the peer endpoint is alive — the keepalive logic counts it as
     /// inbound activity.
@@ -120,7 +121,7 @@ impl PeerStream {
     pub(crate) async fn recv(&mut self) -> Option<Incoming> {
         match self {
             PeerStream::Inbound(stream) => match stream.next().await? {
-                Ok(ws::Message::Binary(payload)) => Some(Incoming::Frame(payload.to_vec())),
+                Ok(ws::Message::Binary(payload)) => Some(Incoming::Frame(payload)),
                 Ok(ws::Message::Close(_)) => None,
                 Ok(_) => Some(Incoming::Activity),
                 Err(err) => {
@@ -129,7 +130,7 @@ impl PeerStream {
                 }
             },
             PeerStream::Outbound(stream) => match stream.next().await? {
-                Ok(WsMessage::Binary(payload)) => Some(Incoming::Frame(payload.to_vec())),
+                Ok(WsMessage::Binary(payload)) => Some(Incoming::Frame(payload)),
                 Ok(WsMessage::Close(_)) => None,
                 Ok(_) => Some(Incoming::Activity),
                 Err(err) => {

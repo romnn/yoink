@@ -342,7 +342,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         notify: notify_tx,
         config,
         config_dir,
-        last_applied_entry_id: None,
+        last_applied_entry: None,
         config_dirty,
         config_write: app::BackgroundWrite::idle(),
         doc_events_tx,
