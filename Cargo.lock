@@ -1886,9 +1886,13 @@ name = "yoink-clipboard"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "clipboard-win",
+ "objc2-app-kit",
  "parking_lot",
+ "thiserror",
  "tokio",
  "tracing",
+ "x11rb",
 ]
 
 [[package]]

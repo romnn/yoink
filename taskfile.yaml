@@ -192,6 +192,11 @@ tasks:
     cmds:
       - cargo fc nextest run -P default --all-targets --no-tests warn {{.CLI_ARGS}}
 
+  test:clipboard:
+    desc: "run the tests that take over the OS clipboard"
+    cmds:
+      - cargo nextest run -P default -p yoink-clipboard --run-ignored ignored-only {{.CLI_ARGS}}
+
   test:doc:
     desc: "run cargo workspace doctests"
     cmds:

@@ -49,5 +49,8 @@ jobs:
           cache-on-failure: true
       - name: Feature-combination tests
         run: task test:fc
+      # They replace what is on the clipboard, so `task test` leaves them out.
+      - name: OS clipboard tests
+        run: ${{ runner.os == 'Linux' && 'xvfb-run ' || '' }}task test:clipboard
       - name: Doc-tests
         run: task test:doc

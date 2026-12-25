@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::ClipboardEvent;
+use crate::confidential::is_confidential;
 use crate::state::WatchState;
 
 pub(crate) enum Command {
@@ -106,6 +107,10 @@ fn poll(
     let Some(event) = state.observe(text) else {
         return;
     };
+    if is_confidential() {
+        tracing::debug!("not capturing a copy marked as confidential");
+        return;
+    }
     match event_tx.try_send(event) {
         // Delivered, or the receiver is gone (app shutting down) and we keep
         // serving set_text quietly — both are nothing to do here.

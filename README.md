@@ -137,6 +137,8 @@ flow locally.
 - Peers trust the LAN by default: device identity is self-asserted over mDNS,
   so only use the default mode on networks you trust. Authenticated device
   identities (TOFU keys) are on the roadmap.
+- Text that a password manager or browser marked as confidential when copying it
+  is never captured. To share it, paste it into the UI.
 - Clipboard watching polls every 400 ms in `auto-share` and `mirror` modes,
   so a copy can take up to half a second to appear remotely.
 - State lives in your platform config dir (`~/.config/yoink` on Linux):
