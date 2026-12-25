@@ -79,7 +79,7 @@ use yoink_clipboard::ClipboardHandle;
 use yoink_core::{DeviceInfo, DocSet, ShareMode};
 use yoink_discovery::Discovery;
 use yoink_server::{ServerCtx, Settings, UiAccess};
-use yoink_sync::{SyncManager, TrustSettings};
+use yoink_sync::{RoomSettings, SyncManager, TrustSettings};
 
 use crate::app::{App, AppChannels};
 use crate::config::Config;
@@ -207,14 +207,6 @@ fn resolve_hardening(args: &Args) -> EffectiveSettings {
     }
 }
 
-fn rooms_to_advertise(rooms: &[String], effective: EffectiveSettings) -> &[String] {
-    if effective.advertise_rooms {
-        rooms
-    } else {
-        &[]
-    }
-}
-
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     init_tracing();
@@ -268,20 +260,22 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let ui_access = remote_ui::access(effective.remote_ui, port)?;
 
     let (clipboard, clipboard_rx) = ClipboardHandle::spawn(Duration::from_millis(400));
-    let seeded_rooms: std::collections::HashSet<String> = config.rooms.iter().cloned().collect();
+    let rooms = RoomSettings {
+        joined: config.rooms.iter().cloned().collect(),
+        // Under `--untrusted` a stranger on the network must not be able to
+        // enumerate our rooms.
+        announce: effective.advertise_rooms,
+    };
     let trust = TrustSettings {
         require_pairing: effective.require_pairing,
         allowed: config.allowed.iter().cloned().collect(),
         blocked: config.blocked.iter().cloned().collect(),
     };
-    let (sync, sync_rx) = SyncManager::new(docs.clone(), device.clone(), trust, &seeded_rooms);
-    // Under `--untrusted` we never advertise our joined room names over mDNS,
-    // so a stranger on the network cannot enumerate them.
-    let advertised_rooms = rooms_to_advertise(&config.rooms, effective);
+    let (sync, sync_rx) = SyncManager::new(docs.clone(), device.clone(), trust, &rooms);
     // Without mDNS, peers are not found automatically, but the web UI,
     // rooms and the clipboard still work, so yoink keeps running.
     let (discovery, discovery_rx) =
-        match Discovery::start(&device.id, &device.name, port, advertised_rooms) {
+        match Discovery::start(&device.id, &device.name, port, &sync.announced_rooms()) {
             Ok((discovery, discovery_rx)) => (Some(discovery), discovery_rx),
             Err(err) => {
                 tracing::warn!(error = %err, "mDNS peer discovery is unavailable");
@@ -332,7 +326,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
         clipboard,
         auto_capture: effective.mode.captures_clipboard(),
         auto_apply: effective.mode.auto_applies(),
-        advertise_rooms: effective.advertise_rooms,
         sync,
         discovery,
         peers,

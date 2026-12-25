@@ -148,6 +148,8 @@ impl SyncManager {
         // leave_room" — never a live connection for an unjoined room.
         let doc = self.docs.get(&peer.scope);
         let key: ConnKey = (peer.device_id.clone(), peer.scope.clone());
+        // Both ends come to the same answer, whichever of them dialed.
+        let dialed_by_smaller_id = dialed_scope.is_some() == (self.device.id < peer.device_id);
         let (hangup_tx, hangup_rx) = watch::channel(false);
         let generation = self.next_generation();
         // Validation + registration must be atomic, and the guard must be
@@ -169,6 +171,16 @@ impl SyncManager {
                     Scope::Room(_) => "refusing a room we have not joined",
                 };
                 (Err(reason), None, keepalive)
+            } else if !dialed_by_smaller_id
+                && state
+                    .connections
+                    .get(&key)
+                    .is_some_and(|old| old.dialed_by_smaller_id)
+            {
+                // Both sides dialed at once, which they do while they disagree on whether this
+                // device or the peer announces a room.
+                // Each keeping the newer connection could close both.
+                (Err("already connected"), None, keepalive)
             } else if let Some(doc) = doc {
                 // Takeover: a fresh HELLO for an already-connected
                 // (device, scope) pair means the existing connection is
@@ -185,6 +197,7 @@ impl SyncManager {
                         generation,
                         hangup: hangup_tx,
                         announced,
+                        dialed_by_smaller_id,
                     },
                 );
                 // An inbound connection can win a race against our own dialer
