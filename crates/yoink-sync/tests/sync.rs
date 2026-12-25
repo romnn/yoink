@@ -1244,6 +1244,11 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
     .await;
 
     assert_eq!(texts(&a.doc), ["kept", "from zzz"]);
+    // What b adds comes after the entries it has.
+    wait_for("the entry of the peer to reach b", || {
+        has(&b.doc, "from zzz")
+    })
+    .await;
     b.doc.add_entry(&b.device, "from b".into()).unwrap();
     wait_for("a copy of b to reach a", || has(&a.doc, "from b")).await;
     a.doc.add_entry(&a.device, "from a".into()).unwrap();
