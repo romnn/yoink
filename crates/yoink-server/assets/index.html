@@ -363,6 +363,12 @@
   }
   .entry-meta .entry-device { color: var(--muted); font-weight: 600; }
 
+  .peer-key {
+    font-family: ui-monospace, monospace;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
   .remote-btn {
     display: inline-flex;
     align-items: center;
@@ -588,6 +594,12 @@ function newRoomPreview() {
   return name ? "↵ opens /r/" + name : "";
 }
 
+/* The start of a device's public key, long enough that nobody can make a second key that
+   begins the same. */
+function shortKey(id) {
+  return id.slice(0, 24).replace(/.{4}(?=.)/g, "$& ");
+}
+
 function peerRow(peer) {
   const status = peer.connected ? "connected" : peer.online ? "online" : "offline";
   const pairing = state.settings.require_pairing;
@@ -606,7 +618,7 @@ function peerRow(peer) {
   }
   return `<div class="row" id="peer-${esc(peer.id)}">
     <span class="dot ${status}"></span>
-    <div class="grow"><div class="peer-name" title="${esc(peer.id)}">${esc(peer.name)}</div></div>
+    <div class="grow"><div class="peer-name" title="${esc(peer.id)}">${esc(peer.name)}</div>${pairing ? `<div class="peer-key">${esc(shortKey(peer.id))}</div>` : ""}</div>
     <span class="peer-status">${esc(statusText)}</span>
     ${control}
   </div>`;
@@ -629,8 +641,12 @@ function roomRow(room) {
 function devicesViewHtml() {
   const peers = state.peers.map(peerRow).join("");
   const rooms = state.rooms.network.map(roomRow).join("");
+  const keyHint = state.settings.require_pairing
+    ? `<p class="hint">Before you pair a device, check that the key below its name is the one it shows here as its own. This device's key: <span class="peer-key">${esc(shortKey(state.device.id))}</span></p>`
+    : "";
   return `<section id="sec-devices">
     <h2>Devices</h2>
+    ${keyHint}
     <div class="card">${peers || `<div class="empty">No other devices yet. Run yoink on another machine on this network and it shows up here.</div>`}</div>
   </section>
   <section id="sec-rooms">

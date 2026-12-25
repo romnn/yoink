@@ -1,21 +1,32 @@
 //! Peer-to-peer document sync over `WebSockets`.
 //!
-//! # Wire protocol (version 3)
+//! # Wire protocol (version 4)
 //!
-//! Every frame is a binary WebSocket message whose first byte is a tag:
+//! A connection starts with the three messages of a Noise `XX` handshake
+//! (`Noise_XX_25519_ChaChaPoly_BLAKE2s`), the dialing side first. Each is a
+//! binary WebSocket message: one byte with the protocol version, then the
+//! Noise message. A peer whose first byte is another version is refused.
 //!
-//! | tag    | name   | payload                                            |
-//! |--------|--------|----------------------------------------------------|
-//! | `0x01` | HELLO  | JSON `{"device_id","device_name","proto","scope"}` |
-//! | `0x02` | ACCEPT | none; the sender took the peer's HELLO             |
-//! | `0x03` | ENTRY  | one [`ClipEntry`](yoink_core::ClipEntry) as JSON   |
+//! The handshake proves to each side that the other holds the secret key its
+//! device id is the public half of. The id of a peer is taken from there and
+//! nowhere else, so copying the id another device announces over mDNS gets
+//! nobody in.
+//!
+//! Everything after the handshake is encrypted with the keys it agreed on.
+//! Every frame is a binary WebSocket message, split into Noise messages of up
+//! to 65535 bytes, and its first byte is a tag:
+//!
+//! | tag    | name   | payload                                          |
+//! |--------|--------|--------------------------------------------------|
+//! | `0x01` | HELLO  | JSON `{"device_name","scope"}`                   |
+//! | `0x02` | ACCEPT | none; the sender took the peer's HELLO           |
+//! | `0x03` | ENTRY  | one [`ClipEntry`](yoink_core::ClipEntry) as JSON |
 //!
 //! `scope` is the string form of [`Scope`] (`"devices"` or `"room:{name}"`)
 //! and selects the history the connection syncs. Each connection carries
 //! exactly one scope, so a peer pair sharing the personal clipboard and two
 //! rooms holds three independent connections. A HELLO whose scope fails to
-//! parse is rejected. A peer that speaks another protocol version is refused
-//! by the version check on its HELLO, before anything else is exchanged.
+//! parse is rejected.
 //!
 //! Devices hand each other single entries and nothing else. No frame removes
 //! an entry or carries more than one, and no frame is larger than
@@ -26,12 +37,12 @@
 //! changes nothing. In the personal scope a device keeps, and passes on, only
 //! entries that it or a device it trusts has created.
 //!
-//! Handshake: the dialing side sends HELLO immediately after connecting,
-//! carrying the scope it wants to sync; the accepting side answers with its
-//! own HELLO echoing that scope. A side that receives a HELLO with a
-//! mismatched protocol version, a scope other than the one it dialed, or a
-//! peer it does not accept in that scope closes the socket — **no document
-//! data may be sent before the peer's HELLO has been validated**.
+//! HELLO exchange: the dialing side sends HELLO first, carrying the scope it
+//! wants to sync; the accepting side answers with its own HELLO echoing that
+//! scope. A side that receives a HELLO with a scope other than the one it
+//! dialed, or from a peer it does not accept in that scope, closes the socket
+//! — **no document data may be sent before the peer's HELLO has been
+//! validated**.
 //! Acceptance is scope-specific. By default the LAN is trusted: a `devices`
 //! HELLO is accepted from any device not explicitly blocked. With
 //! `--require-pairing` it flips to an allowlist — accepted only from an
@@ -97,10 +108,12 @@
 mod connection;
 mod dialer;
 mod frames;
+mod secure;
 mod socket;
 
 use axum::response::Response;
 use parking_lot::Mutex;
+pub use secure::DeviceKey;
 use socket::PeerSocket;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,12 +125,15 @@ use yoink_discovery::PeerInfo;
 
 const EVENT_QUEUE: usize = 64;
 
-/// Largest frame a peer may send, and the cap both ends put on a WebSocket message.
+/// Largest frame a peer may send.
 ///
 /// It fits the JSON of the largest entry a device can create: JSON spends at most six bytes
 /// on one byte of a string (`\u0000`), and the rest covers the tag, the field names and the
 /// two numbers.
 pub const MAX_FRAME_BYTES: usize = 6 * MAX_ENTRY_BYTES + 256;
+
+/// The cap both ends put on a WebSocket message: the largest frame, encrypted.
+pub const MAX_MESSAGE_BYTES: usize = secure::sealed_len(MAX_FRAME_BYTES);
 
 /// How often a connection sends a WebSocket ping when otherwise idle.
 pub const KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -142,7 +158,7 @@ pub enum SyncEvent {
     /// `(device id, scope)` takes over the old one (see the crate docs on
     /// takeover).
     PeerConnected {
-        /// Stable id of the peer device, as advertised in its HELLO.
+        /// Stable id of the peer device, which it has proven to own.
         device_id: String,
         /// Human-readable label from the peer's HELLO, so the app can name a
         /// peer that connected before (or without) being resolved via mDNS.
@@ -172,6 +188,8 @@ pub enum SyncEvent {
 pub struct SyncManager {
     docs: Arc<DocSet>,
     device: DeviceInfo,
+    /// Proves to peers that `device.id` is ours.
+    key: DeviceKey,
     state: Mutex<State>,
     events: mpsc::Sender<SyncEvent>,
     /// Lets `&self` methods hand a manager reference to spawned tasks
@@ -296,6 +314,7 @@ struct DialerHandle {
 }
 
 impl SyncManager {
+    /// `key` is this device's identity, and `device_name` what peers call it.
     /// `trust` seeds the personal-scope trust model (allowlist vs. trust-the-
     /// LAN, plus the persisted paired/blocked sets) and `rooms` the
     /// room membership; every seeded room is joined exactly as if
@@ -303,14 +322,19 @@ impl SyncManager {
     /// `docs` when missing).
     pub fn new(
         docs: Arc<DocSet>,
-        device: DeviceInfo,
+        key: DeviceKey,
+        device_name: String,
         trust: TrustSettings,
         rooms: &RoomSettings,
     ) -> (Arc<Self>, mpsc::Receiver<SyncEvent>) {
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
         let manager = Arc::new_cyclic(|weak| Self {
             docs,
-            device,
+            device: DeviceInfo {
+                id: key.device_id(),
+                name: device_name,
+            },
+            key,
             state: Mutex::new(State {
                 require_pairing: trust.require_pairing,
                 allowed: trust.allowed,
@@ -573,13 +597,13 @@ impl SyncManager {
     /// upgrade request here. The connection's scope is whatever the peer's
     /// HELLO asks for.
     ///
-    /// The WebSocket is capped at [`MAX_FRAME_BYTES`], since nothing a peer
+    /// The WebSocket is capped at [`MAX_MESSAGE_BYTES`], since nothing a peer
     /// sends is trusted before its HELLO is validated.
     pub fn accept(self: &Arc<Self>, upgrade: axum::extract::ws::WebSocketUpgrade) -> Response {
         let manager = Arc::clone(self);
         upgrade
-            .max_message_size(MAX_FRAME_BYTES)
-            .max_frame_size(MAX_FRAME_BYTES)
+            .max_message_size(MAX_MESSAGE_BYTES)
+            .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
                 manager
                     .run_connection(PeerSocket::inbound(socket), None, None)

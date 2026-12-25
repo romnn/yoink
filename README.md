@@ -113,9 +113,15 @@ flow locally.
 - **Trust model** — by default, every discovered device on the LAN is trusted
   unless you explicitly block it. `--require-pairing` flips the personal
   clipboard to a persisted allowlist where both devices must pair each other.
+  Pairing remembers the other device's key, so nobody else on the network can
+  take its place. When you pair, compare the key the web UI shows for the
+  device with the one it shows for itself.
   `--untrusted` is a conservative preset for networks you do not control:
   strict pairing, manual share mode, and no mDNS advertisement of your joined
   room names.
+- **Encryption** — a device's id is its public key. Every connection starts with
+  a [Noise](https://noiseprotocol.org) handshake in which both devices prove
+  that they own their id, and is encrypted from then on.
 - **Sync** — a history is a set of entries, and every device keeps the newest
   200 of them, or fewer when they add up to more than 4 MiB. Peers hand each
   other single entries over a WebSocket, first the ones they hold and then
@@ -142,9 +148,10 @@ flow locally.
 
 - Text only for now, and at most 1 MiB per text: a longer one is not shared,
   and the web UI says so.
-- Peers trust the LAN by default: device identity is self-asserted over mDNS,
-  so only use the default mode on networks you trust. Authenticated device
-  identities (TOFU keys) are on the roadmap.
+- Peers trust the LAN by default: any device on it may join in, so only use the
+  default mode on networks you trust.
+- Devices with yoink versions that speak different sync protocols refuse each
+  other, so update all of them together.
 - Text that a password manager or browser marked as confidential when copying it
   is never captured. To share it, paste it into the UI.
 - Clipboard watching polls every 400 ms in `auto-share` and `mirror` modes,
@@ -153,8 +160,9 @@ flow locally.
   Sway and Hyprland, tell yoink of each copy at once. On others yoink goes
   through Xwayland.
 - State lives in your platform config dir (`~/.config/yoink` on Linux):
-  `config.toml` (device id, name, paired devices, blocked devices, and joined
-  rooms). Clipboard history is not persisted.
+  `config.toml` (name, paired devices, blocked devices, and joined rooms) and
+  `device.key` (the secret this device proves its identity with; keep it
+  private). Clipboard history is not persisted.
 
 ## License
 

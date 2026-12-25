@@ -9,27 +9,17 @@ const TAG_HELLO: u8 = 0x01;
 const TAG_ACCEPT: u8 = 0x02;
 const TAG_ENTRY: u8 = 0x03;
 
-/// Largest HELLO payload, ample for a room's name and a device's id and name, which are kept for
-/// as long as the device is known.
+/// Largest HELLO payload, ample for a room's name and a device's name, which is kept for as long
+/// as the device is known.
 const MAX_HELLO_BYTES: usize = 4 * 1024;
 
-/// Handshake payload exchanged as the first frame on every connection.
+/// Payload exchanged as the first encrypted frame on every connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Hello {
-    pub device_id: String,
     pub device_name: String,
-    pub proto: u32,
-    /// Which shared space this connection syncs (protocol v2). Scope's
-    /// strict string parsing rejects malformed values at decode time. The
-    /// field defaults to `Devices` when absent so a v1 HELLO (which predates
-    /// it) still decodes and gets refused by the version check with a clear
-    /// log line, instead of surfacing as malformed JSON.
-    #[serde(default = "scope_devices")]
+    /// Which shared space this connection syncs. Scope's strict string parsing
+    /// rejects malformed values at decode time.
     pub scope: Scope,
-}
-
-fn scope_devices() -> Scope {
-    Scope::Devices
 }
 
 /// A frame as received.
@@ -109,7 +99,7 @@ fn tagged_json(tag: u8, value: &impl Serialize) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::MAX_FRAME_BYTES;
-    use yoink_core::{DeviceInfo, MAX_ENTRY_BYTES, PROTOCOL_VERSION};
+    use yoink_core::{DeviceInfo, MAX_ENTRY_BYTES};
 
     fn device() -> DeviceInfo {
         DeviceInfo {
@@ -122,9 +112,7 @@ mod tests {
     fn hello_roundtrip() {
         for scope in [Scope::Devices, Scope::room("attic")] {
             let sent = Hello {
-                device_id: "dev-1".into(),
                 device_name: "laptop".into(),
-                proto: PROTOCOL_VERSION,
                 scope,
             };
             let bytes = hello(&sent);
@@ -134,26 +122,11 @@ mod tests {
     }
 
     #[test]
-    fn hello_without_scope_defaults_to_devices() {
-        // A v1 HELLO never carried a scope; it must decode (as Devices) so
-        // the version check can refuse it explicitly.
-        let mut bytes = vec![TAG_HELLO];
-        bytes.extend_from_slice(br#"{"device_id":"x","device_name":"y","proto":1}"#);
-        match Frame::decode(&bytes).unwrap() {
-            Frame::Hello(hello) => {
-                assert_eq!(hello.scope, Scope::Devices);
-                assert_eq!(hello.proto, 1);
-            }
-            other => panic!("expected HELLO, got {}", other.name()),
-        }
-    }
-
-    #[test]
     fn hello_with_invalid_scope_is_rejected() {
         for scope in ["room:Bad Name", "room:", "attic", ""] {
             let mut bytes = vec![TAG_HELLO];
             let json = format!(
-                r#"{{"device_id":"x","device_name":"y","proto":2,"scope":{}}}"#,
+                r#"{{"device_name":"y","scope":{}}}"#,
                 serde_json::to_string(scope).unwrap()
             );
             bytes.extend_from_slice(json.as_bytes());
@@ -218,9 +191,7 @@ mod tests {
     #[test]
     fn long_hello_is_rejected() {
         let long = Hello {
-            device_id: "dev-1".into(),
             device_name: "x".repeat(MAX_HELLO_BYTES),
-            proto: PROTOCOL_VERSION,
             scope: Scope::Devices,
         };
         assert!(matches!(
@@ -240,7 +211,7 @@ mod tests {
 
         // Valid JSON with missing fields must also fail.
         let mut bytes = vec![TAG_HELLO];
-        bytes.extend_from_slice(br#"{"device_id":"x"}"#);
+        bytes.extend_from_slice(br#"{"device_name":"x"}"#);
         assert!(matches!(
             Frame::decode(&bytes),
             Err(FrameError::BadHello(_))

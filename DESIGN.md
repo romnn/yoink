@@ -74,11 +74,17 @@ entries to the OS clipboard automatically.
 
 ## Threat model (v1)
 
-The LAN is trusted by default. Device identity is self-asserted over mDNS, so
-a hostile network can impersonate devices or join rooms. `--untrusted` opts
-into the safer preset available today: strict pairing, manual share mode, and
-no mDNS advertisement of our joined room names.
-Mitigations on the roadmap: TOFU device keys for pairing, optional room codes
-that derive an HMAC for the HELLO and an encryption key for frames. The sync
-handshake already enforces "no document data before validation", which is
-where those checks will slot in.
+The LAN is trusted by default: any device on it may sync, and anyone can join a
+room. `--untrusted` opts into the safer preset: strict pairing, manual share
+mode, and no mDNS advertisement of our joined room names.
+
+A device's id is its public key. Every sync connection starts with a Noise `XX`
+handshake that proves both ids, and is encrypted from then on, so nobody can
+take the place of a paired device or listen in on a connection. What mDNS
+announces, names included, stays unproven until a device connects; the first
+pairing is therefore trust on first use, and the UI shows the keys to compare.
+An entry names the device that created it, and only the devices that pass it on
+vouch for that. Blocking is weaker than pairing: a blocked device that makes
+itself a new key is a new device.
+
+On the roadmap: optional room codes, so that a room can be closed to strangers.

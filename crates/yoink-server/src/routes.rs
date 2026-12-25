@@ -248,7 +248,7 @@ mod tests {
     use tower::ServiceExt;
     use yoink_core::{DeviceInfo, DocSet, ShareMode};
     use yoink_discovery::PeerInfo;
-    use yoink_sync::{RoomSettings, SyncManager, TrustSettings};
+    use yoink_sync::{DeviceKey, RoomSettings, SyncManager, TrustSettings};
 
     /// A full production router around a self-contained [`ServerCtx`], serving the UI to
     /// this machine only.
@@ -275,7 +275,8 @@ mod tests {
         };
         let (sync, _events) = SyncManager::new(
             docs.clone(),
-            device.clone(),
+            DeviceKey::generate().expect("test key"),
+            device.name.clone(),
             TrustSettings::default(),
             &RoomSettings::default(),
         );
