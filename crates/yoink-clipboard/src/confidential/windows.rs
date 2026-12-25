@@ -1,7 +1,12 @@
 use clipboard_win::{ErrorCode, formats::RawData, get_clipboard, is_format_avail, register_format};
 
-/// Marks a copy as confidential by being present at all.
-const EXCLUDE_FROM_MONITORS: &str = "ExcludeClipboardContentFromMonitorProcessing";
+/// Mark a copy as confidential by being present at all.
+///
+/// The second one is older than the Windows clipboard history, and KeePass can be set to use it.
+const EXCLUSIONS: [&str; 2] = [
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "Clipboard Viewer Ignore",
+];
 
 /// Hold a 32-bit integer, where zero asks clipboard tools to keep out.
 ///
@@ -9,8 +14,10 @@ const EXCLUDE_FROM_MONITORS: &str = "ExcludeClipboardContentFromMonitorProcessin
 const PERMISSIONS: [&str; 2] = ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
 
 pub(super) fn has_marker() -> Result<bool, ErrorCode> {
-    if is_format_avail(format_id(EXCLUDE_FROM_MONITORS)?) {
-        return Ok(true);
+    for name in EXCLUSIONS {
+        if is_format_avail(format_id(name)?) {
+            return Ok(true);
+        }
     }
     for name in PERMISSIONS {
         let format = format_id(name)?;

@@ -35,8 +35,10 @@ pub(super) enum MarkerError {
     Window(#[from] ReplyOrIdError),
     #[error("the X server has no screen")]
     NoScreen,
-    #[error("the app that owns the clipboard did not list its formats")]
+    #[error("the app that owns the clipboard did not answer")]
     Timeout,
+    #[error("the app that owns the clipboard sent something other than a list of formats")]
+    NoList,
 }
 
 /// Asks the app that owns the clipboard which formats it offers.
@@ -84,7 +86,7 @@ pub(super) fn has_marker() -> Result<bool, MarkerError> {
             None => std::thread::sleep(REPLY_POLL_INTERVAL),
         }
     };
-    // The clipboard was cleared, or its owner lists no formats and so no marker either.
+    // The clipboard is empty, or its owner does not list formats and so has no marker either.
     if answer.property == NONE {
         return Ok(false);
     }
@@ -93,12 +95,11 @@ pub(super) fn has_marker() -> Result<bool, MarkerError> {
             false,
             window,
             atoms.YOINK_OFFERED_FORMATS,
-            AtomEnum::ATOM,
+            AtomEnum::ANY,
             0,
             u32::MAX,
         )?
         .reply()?;
-    Ok(formats
-        .value32()
-        .is_some_and(|mut formats| formats.any(|format| format == atoms.PASSWORD_MANAGER_HINT)))
+    let mut formats = formats.value32().ok_or(MarkerError::NoList)?;
+    Ok(formats.any(|format| format == atoms.PASSWORD_MANAGER_HINT))
 }

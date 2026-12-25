@@ -37,6 +37,16 @@ async fn confidential_copies_are_not_captured() {
         .text("hunter2")
         .unwrap();
     tokio::time::sleep(SETTLE).await;
+    // Windows has a second kind of marker, which counts by being there at all.
+    #[cfg(windows)]
+    {
+        clipboard
+            .set()
+            .exclude_from_monitoring()
+            .text("hunter3")
+            .unwrap();
+        tokio::time::sleep(SETTLE).await;
+    }
     clipboard.set_text("an ordinary copy").unwrap();
 
     // The first event is the ordinary copy, so the marked one produced none.

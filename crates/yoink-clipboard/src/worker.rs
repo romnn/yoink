@@ -107,8 +107,13 @@ fn poll(
     let Some(event) = state.observe(text) else {
         return;
     };
-    if is_confidential() {
-        tracing::debug!("not capturing a copy marked as confidential");
+    // The markers come from a second look at the clipboard, so they belong to this text only if
+    // it is still there afterwards.
+    // An app that offers a password for a single paste, for example, is gone by then.
+    // Whatever replaced the text is a new copy to the next poll.
+    let ClipboardEvent::Copied(text) = &event;
+    if is_confidential() || clipboard.get_text().ok().as_ref() != Some(text) {
+        tracing::debug!("not capturing a copy that is confidential or already gone");
         return;
     }
     match event_tx.try_send(event) {

@@ -19,7 +19,7 @@ cfg_select! {
     }
 }
 
-/// Whether the text now on the clipboard must not be shared.
+/// Whether what is on the clipboard now must not be shared.
 ///
 /// True as well when the markers cannot be read: losing a copy is better than sending a
 /// password to other devices.
