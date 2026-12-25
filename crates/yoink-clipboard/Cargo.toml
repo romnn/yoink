@@ -25,4 +25,5 @@ clipboard-win = { workspace = true }
 
 [target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
 thiserror = { workspace = true }
+wl-clipboard-rs = { workspace = true }
 x11rb = { workspace = true }
