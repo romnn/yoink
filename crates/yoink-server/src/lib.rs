@@ -32,10 +32,11 @@
 //! always pass. Under the default [`UiAccess::LoopbackOnly`] every other
 //! client is refused, so only `/sync` is reachable from the LAN, and it never
 //! reveals document data before the sync handshake validates the peer.
-//! The guard first refuses requests a browser may have made on behalf of
-//! another website: a cross-site `Origin`, or a public DNS name in `Host`
-//! (DNS rebinding). Without that, any page open in a local browser could
-//! drive the API or read the history over the UI WebSocket.
+//! Before any of that, every route, `/sync` included, refuses requests a
+//! browser may have made on behalf of another website: a cross-site
+//! `Origin`, or a public DNS name in `Host` (DNS rebinding). Without that,
+//! any page open in a local browser could drive the API or read the history
+//! over a WebSocket.
 //! [`UiAccess::Remote`] admits other devices too, with the secret token
 //! ([`RemoteAuth::Token`]) or without any check ([`RemoteAuth::Open`]); the
 //! `access` module documents the token flow. `/api/remote` hands out the

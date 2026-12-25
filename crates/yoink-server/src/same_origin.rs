@@ -1,10 +1,10 @@
-//! Defenses against other websites driving the web UI through the user's browser.
+//! Defenses against other websites driving yoink through the user's browser.
 //!
-//! The access guard trusts a client by its address, and a browser shares its address with
-//! every site it has open.
+//! The access guard trusts a client by its address, `/sync` by default trusts every device,
+//! and a browser shares its address with every site it has open.
 //! Two attacks follow, and this module refuses the requests each one needs.
 //!
-//! - **Cross-site requests.** A page on another site can POST to the API or open the UI
+//! - **Cross-site requests.** A page on another site can POST to the API or open a
 //!   WebSocket on `localhost`.
 //!   WebSocket connections are exempt from the same-origin policy, so that page could even
 //!   read the history.
@@ -16,10 +16,14 @@
 //!   Its requests still carry that public domain in `Host`, so only hosts a public DNS
 //!   name cannot be are accepted: IP literals, `localhost` names, single-label names and
 //!   mDNS `.local` names.
+//!
+//! Syncing peers pass both checks: they send no `Origin` and dial each other by IP address.
 
 use axum::extract::Request;
 use axum::http::uri::Authority;
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const MISSING_HOST_MESSAGE: &str = "request has no Host header";
@@ -29,9 +33,18 @@ const UNTRUSTED_HOST_MESSAGE: &str =
 
 const CROSS_ORIGIN_MESSAGE: &str = "requests from other websites are not allowed";
 
+/// Middleware refusing requests a browser may have made on behalf of another website.
+pub(crate) async fn refuse_cross_site(request: Request, next: Next) -> Response {
+    if let Some(reason) = rejection(&request) {
+        tracing::debug!(path = %request.uri().path(), reason, "rejected possibly cross-site request");
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+    next.run(request).await
+}
+
 /// Returns why `request` must be refused as possibly made on behalf of another website,
 /// or `None` when it is safe to serve.
-pub(crate) fn rejection(request: &Request) -> Option<&'static str> {
+fn rejection(request: &Request) -> Option<&'static str> {
     let Some(host) = request_host(request) else {
         return Some(MISSING_HOST_MESSAGE);
     };

@@ -3,6 +3,7 @@
 use crate::ServerCtx;
 use crate::access::{UiAccess, guard_ui, require_loopback};
 use crate::remote::remote_links;
+use crate::same_origin::refuse_cross_site;
 use crate::state_json::build_state;
 use axum::Router;
 use axum::body::Bytes;
@@ -61,6 +62,8 @@ pub(crate) fn router(ctx: ServerCtx, access: UiAccess) -> Router {
         // Added after the guard layer on purpose: `/sync` must stay reachable
         // from the LAN; the sync handshake itself enforces device trust.
         .route("/sync", get(sync))
+        // The outermost layer, so it covers every route, `/sync` included.
+        .layer(middleware::from_fn(refuse_cross_site))
         .with_state(ctx)
 }
 
@@ -618,29 +621,33 @@ mod tests {
     /// WebSocket connections bypass the same-origin policy, so another site's page
     /// could otherwise subscribe to the history.
     #[tokio::test]
-    async fn ui_socket_refuses_other_origins() {
-        let (app, _ctx) = test_app();
-        let mut req = local_request("/ws/ui");
-        req.headers_mut().insert(
-            header::ORIGIN,
-            "https://evil.example".parse().expect("origin header"),
-        );
-        let res = app.oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    async fn sockets_refuse_other_origins() {
+        for path in ["/ws/ui", "/sync"] {
+            let (app, _ctx) = test_app();
+            let mut req = local_request(path);
+            req.headers_mut().insert(
+                header::ORIGIN,
+                "https://evil.example".parse().expect("origin header"),
+            );
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+        }
     }
 
     /// A rebinding page is same-origin with itself; its public domain in `Host`
     /// is what gives it away, even on loopback.
     #[tokio::test]
     async fn dns_rebinding_hosts_are_refused_on_loopback() {
-        let (app, _ctx) = test_app();
-        let mut req = local_request("/api/state");
-        req.headers_mut().insert(
-            header::HOST,
-            "evil.example:7679".parse().expect("host header"),
-        );
-        let res = app.oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        for path in ["/api/state", "/sync"] {
+            let (app, _ctx) = test_app();
+            let mut req = local_request(path);
+            req.headers_mut().insert(
+                header::HOST,
+                "evil.example:7679".parse().expect("host header"),
+            );
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+        }
     }
 
     #[tokio::test]
