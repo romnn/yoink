@@ -86,7 +86,7 @@ pub(crate) fn run(
             Ok(Command::SetText(text)) => match clipboard.set_text(text.as_str()) {
                 // Only suppress on success: a failed write leaves the
                 // clipboard unchanged, so there is no echo to swallow.
-                Ok(()) => state.record_set(text),
+                Ok(()) => state.seed(text),
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to write text to OS clipboard");
                 }
