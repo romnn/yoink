@@ -150,7 +150,9 @@ fn read_to_end(mut pipe: impl io::Read + AsFd) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 8192];
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
         let timeout = Timespec::try_from(left).map_err(io::Error::other)?;
         let readable = rustix::io::retry_on_intr(|| {
             poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&timeout))
