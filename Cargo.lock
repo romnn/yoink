@@ -2153,7 +2153,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "yoink"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-clipboard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "parking_lot",
  "serde",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-discovery"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mdns-sd",
  "thiserror",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "curve25519-dalek",
