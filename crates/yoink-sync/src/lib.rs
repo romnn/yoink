@@ -54,6 +54,9 @@
 //! *takes over*: the existing connection is assumed to be a zombie (the
 //! peer restarted or gave up on it) and is torn down in favor of the new
 //! socket; connections to the same device in other scopes are untouched.
+//! The existing connection stays open until the peer's ACCEPT arrives on
+//! the new socket, because a peer that has not taken the new socket in yet
+//! would take the close for a disconnect.
 //! After validation each side sends ACCEPT, which the peer expects as
 //! promptly as the HELLO. Once a side has the peer's
 //! ACCEPT it sends every entry of its history as an ENTRY frame, and from then
@@ -116,10 +119,11 @@ use parking_lot::Mutex;
 pub use secure::DeviceKey;
 use socket::PeerSocket;
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use yoink_core::{DeviceInfo, DocSet, MAX_ENTRY_BYTES, Scope, sanitize_room_name};
 use yoink_discovery::PeerInfo;
 
@@ -291,11 +295,14 @@ impl Default for Keepalive {
 /// A live, handshake-complete connection.
 struct ConnectionHandle {
     generation: u64,
-    /// Sending `true` (or dropping the handle, which closes the channel)
-    /// makes the connection task tear the socket down immediately — even
+    /// Dropping it makes the connection task tear the socket down immediately — even
     /// mid-send, so a peer wedged in TCP backpressure cannot keep the socket
     /// open.
-    hangup: watch::Sender<bool>,
+    ///
+    /// Nothing is ever sent, and it never leaves the registry.
+    /// Whoever removes a handle under the state lock has therefore hung up every socket of
+    /// that peer and scope, and no socket stays open that the registry does not know of.
+    hangup: oneshot::Sender<Infallible>,
     /// Whether [`SyncEvent::PeerConnected`] has been emitted for this entry,
     /// so whoever removes it knows whether a `PeerDisconnected` is owed.
     /// Only read or written under the state lock.
@@ -303,12 +310,12 @@ struct ConnectionHandle {
     /// Whether the side with the smaller device id dialed it, which is the one to keep when both
     /// did.
     dialed_by_smaller_id: bool,
-    /// Hangs up the connection this one replaced, once dropped.
+    /// The [`Self::hangup`] of the connection this one replaced.
     ///
     /// Kept until the peer's ACCEPT, which the peer sends only after it has registered this
     /// connection.
     /// If the old one closed earlier, the peer could take that for a disconnect.
-    replaced: Option<watch::Sender<bool>>,
+    replaced: Option<oneshot::Sender<Infallible>>,
 }
 
 struct DialerHandle {
@@ -379,7 +386,7 @@ impl SyncManager {
     /// unaffected either way — trust does not govern rooms.
     pub fn set_trusted(&self, device_id: &str, trusted: bool) {
         let key: ConnKey = (device_id.to_string(), Scope::Devices);
-        let teardown = {
+        {
             let mut state = self.state.lock();
             if state.require_pairing {
                 if trusted {
@@ -392,26 +399,16 @@ impl SyncManager {
             } else {
                 state.blocked.insert(device_id.to_string());
             }
-            if state.devices_trusted(device_id) {
-                None
-            } else {
+            if !state.devices_trusted(device_id) {
+                // Now distrusted: drop the live connection and stop dialing.
                 self.docs.devices().remove_entries_of(device_id);
-                Some((state.connections.remove(&key), state.dialers.remove(&key)))
-            }
-        };
-        match teardown {
-            // Now trusted: dial if the peer is discovered and the rule elects us.
-            None => self.maybe_spawn_dialer(device_id, &Scope::Devices),
-            // Now distrusted: drop the live connection and stop dialing.
-            Some((connection, dialer)) => {
-                if let Some(dialer) = dialer {
-                    let _ = dialer.cancel.send(());
-                }
-                if let Some(connection) = connection {
-                    self.drop_connection(&key, &connection);
-                }
+                state.dialers.remove(&key);
+                self.disconnect(&mut state, &key);
+                return;
             }
         }
+        // Now trusted: dial if the peer is discovered and the rule elects us.
+        self.maybe_spawn_dialer(device_id, &Scope::Devices);
     }
 
     /// Whether `device_id` is currently trusted for the `devices` scope under
@@ -519,38 +516,21 @@ impl SyncManager {
     /// inbound HELLOs for the room are refused until it is joined again.
     pub fn leave_room(&self, name: &str) {
         let scope = Scope::room(name);
-        let (dialers, connections) = {
-            let mut state = self.state.lock();
-            if !state.joined.remove(name) {
-                return;
-            }
-            let dialer_keys: Vec<ConnKey> = state
-                .dialers
-                .keys()
-                .filter(|(_, dialer_scope)| *dialer_scope == scope)
-                .cloned()
-                .collect();
-            let dialers: Vec<DialerHandle> = dialer_keys
-                .iter()
-                .filter_map(|key| state.dialers.remove(key))
-                .collect();
-            let connection_keys: Vec<ConnKey> = state
-                .connections
-                .keys()
-                .filter(|(_, connection_scope)| *connection_scope == scope)
-                .cloned()
-                .collect();
-            let connections: Vec<(ConnKey, ConnectionHandle)> = connection_keys
-                .into_iter()
-                .filter_map(|key| state.connections.remove(&key).map(|conn| (key, conn)))
-                .collect();
-            (dialers, connections)
-        };
-        for dialer in dialers {
-            let _ = dialer.cancel.send(());
+        let mut state = self.state.lock();
+        if !state.joined.remove(name) {
+            return;
         }
-        for (key, connection) in connections {
-            self.drop_connection(&key, &connection);
+        state
+            .dialers
+            .retain(|(_, dialer_scope), _| *dialer_scope != scope);
+        let connection_keys: Vec<ConnKey> = state
+            .connections
+            .keys()
+            .filter(|(_, connection_scope)| *connection_scope == scope)
+            .cloned()
+            .collect();
+        for key in &connection_keys {
+            self.disconnect(&mut state, key);
         }
     }
 
@@ -629,15 +609,26 @@ impl SyncManager {
         }
     }
 
-    /// Tear down a connection handle that has already been removed from the
-    /// registry, emitting the disconnect iff the peer had been announced.
-    fn drop_connection(&self, key: &ConnKey, handle: &ConnectionHandle) {
-        let _ = handle.hangup.send(true);
+    /// Removes the connection of `key` from the registry, which hangs it up along with the one
+    /// it replaced, and emits the disconnect iff the peer had been announced.
+    ///
+    /// The handle is dropped here, under the state lock that `state` was borrowed from.
+    /// A handle taken out of the lock would keep sockets open that no revocation can find.
+    fn disconnect(&self, state: &mut State, key: &ConnKey) {
+        let Some(handle) = state.connections.remove(key) else {
+            return;
+        };
+        let (device_id, scope) = key;
         if handle.announced {
+            tracing::info!(peer = %device_id, %scope, "peer disconnected");
             self.emit(SyncEvent::PeerDisconnected {
-                device_id: key.0.clone(),
-                scope: key.1.clone(),
+                device_id: device_id.clone(),
+                scope: scope.clone(),
             });
+        } else {
+            // Never announced: a refused/failed handshake, not a real
+            // session — logging it as a disconnect reads like flapping.
+            tracing::debug!(peer = %device_id, %scope, "connection closed before announcement");
         }
     }
 }

@@ -6,9 +6,10 @@ use crate::frames::{self, Frame, Hello};
 use crate::secure::{SecureSink, SecureSocket, SecureStream};
 use crate::socket::{Incoming, PeerSocket};
 use crate::{ConnKey, ConnectionHandle, Keepalive, SyncEvent, SyncManager};
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use yoink_core::{ClipDoc, ClipEntry, Scope, TooLarge};
 
@@ -21,8 +22,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How a connection ended, from the dialer's perspective.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionOutcome {
-    /// The peer proved it accepted us (sent ACCEPT) and
-    /// `PeerConnected` was emitted; redialing may start fresh.
+    /// The peer proved it accepted us (sent ACCEPT); redialing may start fresh.
     Established,
     /// Ended before the peer sent ACCEPT: connect/handshake
     /// failure, local rejection, or the peer refusing us and closing. The
@@ -169,7 +169,7 @@ impl SyncManager {
         // Both ends come to the same answer, whichever of them dialed.
         let dialed_by_smaller_id = dialed.is_some() == (self.device.id < peer.device_id);
         let owning_dialer = dialed.map(|dialed| dialed.dialer);
-        let (hangup_tx, hangup_rx) = watch::channel(false);
+        let (hangup_tx, hangup_rx) = oneshot::channel();
         let generation = self.next_generation();
         // Validation + registration must be atomic, and the guard must be
         // fully out of scope before the close().await paths below.
@@ -208,6 +208,7 @@ impl SyncManager {
                 // state carries over so the app's view (peer is connected)
                 // stays consistent even if this connection dies before
                 // announcing itself.
+                // The new entry keeps the old socket open, and lets go of the one before it.
                 let displaced = state.connections.remove(&key);
                 let announced = displaced.as_ref().is_some_and(|old| old.announced);
                 if displaced.is_some() {
@@ -261,11 +262,11 @@ impl SyncManager {
             generation,
             keepalive,
         };
-        let announced = self.pump(&registered, &mut socket, hangup_rx).await;
+        let accepted = self.pump(&registered, &mut socket, hangup_rx).await;
 
         close_socket(socket).await;
         self.finish_connection(&key, generation);
-        if announced {
+        if accepted {
             ConnectionOutcome::Established
         } else {
             ConnectionOutcome::Failed
@@ -279,23 +280,28 @@ impl SyncManager {
         })
     }
 
-    /// Runs an accepted connection to its end.
-    /// Returns whether the peer was announced (`PeerConnected` emitted), which happens once
-    /// its ACCEPT arrives.
+    /// Runs a registered connection until it ends or the registry drops its `hangup`.
     ///
+    /// Returns whether the peer accepted us, which its ACCEPT says.
     /// Entries then flow in both directions at once.
     /// Neither direction waits for the other, so two devices that each have a full history
     /// for the other cannot block one another with unread data.
+    ///
+    /// A connection that was replaced in the meantime works like any other until it is hung
+    /// up, because the peer may still count on it, see [`ConnectionHandle::replaced`].
     async fn pump(
         &self,
         conn: &Registered<'_>,
         socket: &mut SecureSocket,
-        mut hangup: watch::Receiver<bool>,
+        mut hangup: oneshot::Receiver<Infallible>,
     ) -> bool {
         // The peer sends ACCEPT as soon as it has validated our HELLO, so it is due as
         // promptly as a HELLO.
         let accepted = tokio::select! {
-            () = hangup_signalled(&mut hangup) => false,
+            // The hangup is looked at first, so a connection that the registry let go of
+            // says nothing more to its peer.
+            biased;
+            _ = &mut hangup => false,
             accepted = tokio::time::timeout(INTRODUCTION_TIMEOUT, exchange_accepts(conn, socket)) => {
                 accepted.unwrap_or(false)
             }
@@ -303,14 +309,10 @@ impl SyncManager {
         if !accepted {
             return false;
         }
-        if !self.try_announce(conn.peer, conn.generation) {
-            // Hanging up on our own could be too early for the peer, see
-            // [`ConnectionHandle::replaced`].
-            hangup_signalled(&mut hangup).await;
-            return false;
-        }
+        self.announce(conn.peer, conn.generation);
         tokio::select! {
-            () = hangup_signalled(&mut hangup) => {}
+            biased;
+            _ = &mut hangup => {}
             () = self.receive_entries(conn, &mut socket.stream) => {}
             () = send_entries(conn, &mut socket.sink) => {}
         }
@@ -349,60 +351,53 @@ impl SyncManager {
         conn.doc.merge(entry, conn.generation)
     }
 
-    /// Emit `PeerConnected` for this connection iff it is still the registered
-    /// one; returns false when the entry is gone or replaced (a de-allow,
-    /// room leave or takeover won the race), in which case the caller must
-    /// wait for the hangup. Emitting under the state lock keeps the event ordered against
-    /// removal sites, which read `announced` to decide whether a
-    /// `PeerDisconnected` is owed (`emit` never blocks, so holding the lock is
-    /// safe).
-    fn try_announce(&self, peer: &Peer, generation: u64) -> bool {
+    /// Emits `PeerConnected` for this connection iff it is still the registered one, and hangs
+    /// up the one it replaced, which the peer no longer counts on.
+    ///
+    /// Nothing happens when the entry is gone or replaced (a de-allow, room leave or takeover
+    /// won the race).
+    /// Emitting under the state lock keeps the event ordered against removal sites, which read
+    /// `announced` to decide whether a `PeerDisconnected` is owed (`emit` never blocks, so
+    /// holding the lock is safe).
+    fn announce(&self, peer: &Peer, generation: u64) {
         let key: ConnKey = (peer.device_id.clone(), peer.scope.clone());
         let mut state = self.state.lock();
-        match state.connections.get_mut(&key) {
-            Some(handle) if handle.generation == generation => {
-                handle.announced = true;
-                handle.replaced = None;
-                tracing::info!(peer = %peer.device_id, name = %peer.device_name, scope = %peer.scope, "peer connected");
-                self.emit(SyncEvent::PeerConnected {
-                    device_id: peer.device_id.clone(),
-                    device_name: peer.device_name.clone(),
-                    scope: peer.scope.clone(),
-                });
-                true
-            }
-            _ => false,
-        }
+        let Some(handle) = state
+            .connections
+            .get_mut(&key)
+            .filter(|handle| handle.generation == generation)
+        else {
+            return;
+        };
+        handle.announced = true;
+        handle.replaced = None;
+        tracing::info!(peer = %peer.device_id, name = %peer.device_name, scope = %peer.scope, "peer connected");
+        self.emit(SyncEvent::PeerConnected {
+            device_id: peer.device_id.clone(),
+            device_name: peer.device_name.clone(),
+            scope: peer.scope.clone(),
+        });
     }
 
     fn finish_connection(self: &Arc<Self>, key: &ConnKey, generation: u64) {
-        let removed = {
+        {
             let mut state = self.state.lock();
-            match state.connections.get(key) {
-                Some(handle) if handle.generation == generation => state.connections.remove(key),
-                // Someone else (set_trusted, leave_room or a takeover)
-                // already removed this connection and dealt with the
-                // disconnect event.
-                _ => None,
-            }
-        };
-        if let Some(handle) = removed {
-            if handle.announced {
-                tracing::info!(peer = %key.0, scope = %key.1, "peer disconnected");
-                self.emit(SyncEvent::PeerDisconnected {
-                    device_id: key.0.clone(),
-                    scope: key.1.clone(),
-                });
-            } else {
-                // Never announced: a refused/failed handshake, not a real
-                // session — logging it as a disconnect reads like flapping.
-                tracing::debug!(peer = %key.0, scope = %key.1, "connection closed before announcement");
+            // Otherwise someone else (set_trusted, leave_room or a takeover)
+            // already removed this connection and dealt with the
+            // disconnect event.
+            if state
+                .connections
+                .get(key)
+                .is_some_and(|handle| handle.generation == generation)
+            {
+                self.disconnect(&mut state, key);
             }
         }
         // Reconnect if the peer is still discovered and eligible in this
         // scope (and the dial rule elects us). A no-op while our own dial
         // loop is registered — it drives its own retries.
-        self.maybe_spawn_dialer_after(&key.0, &key.1, crate::dialer::REDIAL_DELAY);
+        let (peer_id, scope) = key;
+        self.maybe_spawn_dialer_after(peer_id, scope, crate::dialer::REDIAL_DELAY);
     }
 }
 
@@ -476,14 +471,6 @@ async fn send_entries(conn: &Registered<'_>, sink: &mut SecureSink) {
             }
         }
     }
-}
-
-/// Completes when the manager signals hangup — explicitly (`send(true)`) or
-/// by dropping the connection handle, which closes the channel.
-async fn hangup_signalled(hangup: &mut watch::Receiver<bool>) {
-    // wait_for checks the current value first and errors when the channel
-    // closes, so a signal sent before we got here is never missed.
-    let _ = hangup.wait_for(|&fired| fired).await;
 }
 
 async fn close_socket(socket: SecureSocket) {
