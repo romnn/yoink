@@ -239,13 +239,6 @@ impl SyncManager {
                 (Err("no document for scope"), None, keepalive)
             }
         };
-        if let Some(old) = displaced {
-            tracing::info!(peer = %peer.device_id, scope = %peer.scope, "new connection takes over; dropping the old one");
-            // The old task's generation no longer matches the registry entry,
-            // so its teardown neither removes our entry nor emits a spurious
-            // PeerDisconnected.
-            let _ = old.hangup.send(true);
-        }
         let doc = match verdict {
             Ok(doc) => doc,
             Err(reason) => {
@@ -266,7 +259,9 @@ impl SyncManager {
                 generation,
                 keepalive,
             };
-            announced = self.pump(&registered, &mut socket, hangup_rx).await;
+            announced = self
+                .pump(&registered, &mut socket, hangup_rx, displaced)
+                .await;
         }
 
         close_socket(socket).await;
@@ -292,11 +287,17 @@ impl SyncManager {
     /// Entries then flow in both directions at once.
     /// Neither direction waits for the other, so two devices that each have a full history
     /// for the other cannot block one another with unread data.
+    ///
+    /// `displaced` is the connection this one replaces.
+    /// It stays open until the peer's ACCEPT, which the peer sends only once this connection has
+    /// replaced the old one there too.
+    /// Closed any earlier, the peer could take the end of the old one for a disconnect.
     async fn pump(
         &self,
         conn: &Registered<'_>,
         socket: &mut SecureSocket,
         mut hangup: watch::Receiver<bool>,
+        displaced: Option<ConnectionHandle>,
     ) -> bool {
         // The peer sends ACCEPT as soon as it has validated our HELLO, so it is due as
         // promptly as a HELLO.
@@ -306,9 +307,20 @@ impl SyncManager {
                 accepted.unwrap_or(false)
             }
         };
-        // A missing registry entry means someone removed it between registration and now.
-        if !accepted || !self.try_announce(conn.peer, conn.generation) {
+        if !accepted {
             return false;
+        }
+        if !self.try_announce(conn.peer, conn.generation) {
+            // Whoever took this connection out of the registry also hangs it up.
+            // A replacement does so only when the peer has switched over as well.
+            hangup_signalled(&mut hangup).await;
+            return false;
+        }
+        if let Some(old) = displaced {
+            tracing::info!(peer = %conn.peer.device_id, scope = %conn.peer.scope, "new connection took over; dropping the old one");
+            // The old task's generation no longer matches the registry entry, so its teardown
+            // neither removes our entry nor emits a spurious `PeerDisconnected`.
+            let _ = old.hangup.send(true);
         }
         tokio::select! {
             () = hangup_signalled(&mut hangup) => {}
@@ -353,7 +365,7 @@ impl SyncManager {
     /// Emit `PeerConnected` for this connection iff it is still the registered
     /// one; returns false when the entry is gone or replaced (a de-allow,
     /// room leave or takeover won the race), in which case the caller must
-    /// hang up. Emitting under the state lock keeps the event ordered against
+    /// wait to be hung up. Emitting under the state lock keeps the event ordered against
     /// removal sites, which read `announced` to decide whether a
     /// `PeerDisconnected` is owed (`emit` never blocks, so holding the lock is
     /// safe).
