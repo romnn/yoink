@@ -303,6 +303,12 @@ struct ConnectionHandle {
     /// Whether the side with the smaller device id dialed it, which is the one to keep when both
     /// did.
     dialed_by_smaller_id: bool,
+    /// Hangs up the connection this one replaced, once dropped.
+    ///
+    /// Kept until the peer's ACCEPT, which the peer sends only after it has registered this
+    /// connection.
+    /// If the old one closed earlier, the peer could take that for a disconnect.
+    replaced: Option<watch::Sender<bool>>,
 }
 
 struct DialerHandle {

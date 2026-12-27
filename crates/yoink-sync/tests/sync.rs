@@ -348,20 +348,24 @@ fn raw_open(client: &mut RawClient, sealed: &[u8]) -> Option<Vec<u8>> {
     Some(frame)
 }
 
-/// Drive a raw client through the HELLO exchange in `scope`: send our HELLO, read
-/// the server's HELLO and ACCEPT, and accept the server in turn.
+/// Drive a raw client through the HELLO exchange in `scope`, up to the server's ACCEPT, which
+/// says that the server has registered the connection.
 /// `None` if the server deviates from the protocol, so the calling test fails
 /// in test context rather than this helper panicking.
-async fn raw_handshake(client: &mut RawClient, device_name: &str, scope: &str) -> Option<()> {
+async fn raw_introduce(client: &mut RawClient, device_name: &str, scope: &str) -> Option<()> {
     raw_send(client, hello_frame(device_name, scope)).await;
     let hello = raw_recv(client).await?;
     let (&hello_tag, _) = hello.split_first()?;
     if hello_tag != TAG_HELLO {
         return None;
     }
-    if raw_recv(client).await? != [TAG_ACCEPT] {
-        return None;
-    }
+    (raw_recv(client).await? == [TAG_ACCEPT]).then_some(())
+}
+
+/// Drive a raw client through the whole introduction: [`raw_introduce`], and accept the server
+/// in turn.
+async fn raw_handshake(client: &mut RawClient, device_name: &str, scope: &str) -> Option<()> {
+    raw_introduce(client, device_name, scope).await?;
     raw_send(client, vec![TAG_ACCEPT]).await;
     Some(())
 }
@@ -1208,6 +1212,70 @@ async fn devices_and_room_connections_coexist_without_cross_bleed() {
     );
     assert!(a_room.entries().iter().all(|e| e.text != "personal"));
     assert!(a.doc.entries().iter().all(|e| e.text != "shared"));
+}
+
+/// The peer may still count on the old connection until it accepts the new one, so the old one
+/// has to keep working up to then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_connection_works_until_the_peer_accepts_the_new_one() {
+    let a = stack("aaa", &["zzz"]).await.expect("test stack");
+    let mut old = raw_connect(a.addr, "zzz").await.expect("connect");
+    raw_handshake(&mut old, "old", "devices")
+        .await
+        .expect("handshake");
+    let mut new = raw_connect(a.addr, "zzz").await.expect("connect");
+    raw_introduce(&mut new, "new", "devices")
+        .await
+        .expect("introduction");
+
+    // The server has registered the new connection, and still uses the old one.
+    a.doc.add_entry(&a.device, "in between".into()).unwrap();
+    let entry = raw_recv_entry(&mut old).await.expect("ENTRY frame");
+    assert_eq!(entry.text, "in between");
+
+    raw_send(&mut new, vec![TAG_ACCEPT]).await;
+    assert!(raw_closed(&mut old).await);
+}
+
+/// Until the peer accepts the new connection there are two, and both end with the trust.
+#[tokio::test(flavor = "multi_thread")]
+async fn unpairing_hangs_up_a_replaced_connection_too() {
+    let a = stack("aaa", &["zzz"]).await.expect("test stack");
+    let mut old = raw_connect(a.addr, "zzz").await.expect("connect");
+    raw_handshake(&mut old, "old", "devices")
+        .await
+        .expect("handshake");
+    let mut new = raw_connect(a.addr, "zzz").await.expect("connect");
+    raw_introduce(&mut new, "new", "devices")
+        .await
+        .expect("introduction");
+
+    a.manager.set_trusted(&id("zzz"), false);
+    assert!(raw_closed(&mut old).await);
+    assert!(raw_closed(&mut new).await);
+}
+
+/// A peer that keeps opening connections without accepting the newest cannot pile them up.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_latest_replaced_connection_stays_open() {
+    let a = stack("aaa", &["zzz"]).await.expect("test stack");
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        let mut client = raw_connect(a.addr, "zzz").await.expect("connect");
+        raw_introduce(&mut client, "raw", "devices")
+            .await
+            .expect("introduction");
+        // Accepted too late: the next connection has replaced it by then.
+        if let Some(previous) = clients.last_mut() {
+            raw_send(previous, vec![TAG_ACCEPT]).await;
+        }
+        clients.push(client);
+    }
+
+    // Sooner than the newest one is given up on for not being accepted.
+    let first = clients.first_mut().expect("three clients");
+    let closed = tokio::time::timeout(Duration::from_secs(2), raw_closed(first)).await;
+    assert_eq!(closed, Ok(true));
 }
 
 #[tokio::test(flavor = "multi_thread")]

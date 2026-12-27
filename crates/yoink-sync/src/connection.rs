@@ -173,7 +173,7 @@ impl SyncManager {
         let generation = self.next_generation();
         // Validation + registration must be atomic, and the guard must be
         // fully out of scope before the close().await paths below.
-        let (verdict, displaced, keepalive) = {
+        let (verdict, keepalive) = {
             let mut state = self.state.lock();
             let keepalive = state.keepalive;
             let accepted = match &peer.scope {
@@ -189,7 +189,7 @@ impl SyncManager {
                     Scope::Devices => "refusing blocked device",
                     Scope::Room(_) => "refusing a room we have not joined",
                 };
-                (Err(reason), None, keepalive)
+                (Err(reason), keepalive)
             } else if !dialed_by_smaller_id
                 && state
                     .connections
@@ -199,7 +199,7 @@ impl SyncManager {
                 // Both sides dialed at once, which they do while they disagree on whether this
                 // device or the peer announces a room.
                 // Each keeping the newer connection could close both.
-                (Err("already connected"), None, keepalive)
+                (Err("already connected"), keepalive)
             } else if let Some(doc) = doc {
                 // Takeover: a fresh HELLO for an already-connected
                 // (device, scope) pair means the existing connection is
@@ -210,6 +210,9 @@ impl SyncManager {
                 // announcing itself.
                 let displaced = state.connections.remove(&key);
                 let announced = displaced.as_ref().is_some_and(|old| old.announced);
+                if displaced.is_some() {
+                    tracing::info!(peer = %peer.device_id, scope = %peer.scope, "new connection takes over");
+                }
                 state.connections.insert(
                     key.clone(),
                     ConnectionHandle {
@@ -217,6 +220,7 @@ impl SyncManager {
                         hangup: hangup_tx,
                         announced,
                         dialed_by_smaller_id,
+                        replaced: displaced.map(|old| old.hangup),
                     },
                 );
                 // An inbound connection can win a race against our own dialer
@@ -230,13 +234,13 @@ impl SyncManager {
                 {
                     state.dialers.remove(&key);
                 }
-                (Ok(doc), displaced, keepalive)
+                (Ok(doc), keepalive)
             } else {
                 // A joined room is guaranteed a doc by join_room, so a miss
                 // means the app tore the doc down mid-leave. Refuse rather
                 // than sync into nothing.
                 tracing::warn!(peer = %peer.device_id, scope = %peer.scope, "no document for scope; refusing");
-                (Err("no document for scope"), None, keepalive)
+                (Err("no document for scope"), keepalive)
             }
         };
         let doc = match verdict {
@@ -251,18 +255,13 @@ impl SyncManager {
         // PeerConnected is deliberately NOT emitted yet: a peer that refuses
         // us sends its HELLO before validating ours, so only its ACCEPT
         // proves it accepted us (see `pump`).
-        let mut announced = false;
-        if socket.sink.send(&frames::accept()).await.is_ok() {
-            let registered = Registered {
-                peer: &peer,
-                doc: &doc,
-                generation,
-                keepalive,
-            };
-            announced = self
-                .pump(&registered, &mut socket, hangup_rx, displaced)
-                .await;
-        }
+        let registered = Registered {
+            peer: &peer,
+            doc: &doc,
+            generation,
+            keepalive,
+        };
+        let announced = self.pump(&registered, &mut socket, hangup_rx).await;
 
         close_socket(socket).await;
         self.finish_connection(&key, generation);
@@ -287,23 +286,17 @@ impl SyncManager {
     /// Entries then flow in both directions at once.
     /// Neither direction waits for the other, so two devices that each have a full history
     /// for the other cannot block one another with unread data.
-    ///
-    /// `displaced` is the connection this one replaces.
-    /// It stays open until the peer's ACCEPT, which the peer sends only once this connection has
-    /// replaced the old one there too.
-    /// Closed any earlier, the peer could take the end of the old one for a disconnect.
     async fn pump(
         &self,
         conn: &Registered<'_>,
         socket: &mut SecureSocket,
         mut hangup: watch::Receiver<bool>,
-        displaced: Option<ConnectionHandle>,
     ) -> bool {
         // The peer sends ACCEPT as soon as it has validated our HELLO, so it is due as
         // promptly as a HELLO.
         let accepted = tokio::select! {
             () = hangup_signalled(&mut hangup) => false,
-            accepted = tokio::time::timeout(INTRODUCTION_TIMEOUT, await_accept(conn, &mut socket.stream)) => {
+            accepted = tokio::time::timeout(INTRODUCTION_TIMEOUT, exchange_accepts(conn, socket)) => {
                 accepted.unwrap_or(false)
             }
         };
@@ -311,16 +304,10 @@ impl SyncManager {
             return false;
         }
         if !self.try_announce(conn.peer, conn.generation) {
-            // Whoever took this connection out of the registry also hangs it up.
-            // A replacement does so only when the peer has switched over as well.
+            // Hanging up on our own could be too early for the peer, see
+            // [`ConnectionHandle::replaced`].
             hangup_signalled(&mut hangup).await;
             return false;
-        }
-        if let Some(old) = displaced {
-            tracing::info!(peer = %conn.peer.device_id, scope = %conn.peer.scope, "new connection took over; dropping the old one");
-            // The old task's generation no longer matches the registry entry, so its teardown
-            // neither removes our entry nor emits a spurious `PeerDisconnected`.
-            let _ = old.hangup.send(true);
         }
         tokio::select! {
             () = hangup_signalled(&mut hangup) => {}
@@ -365,7 +352,7 @@ impl SyncManager {
     /// Emit `PeerConnected` for this connection iff it is still the registered
     /// one; returns false when the entry is gone or replaced (a de-allow,
     /// room leave or takeover won the race), in which case the caller must
-    /// wait to be hung up. Emitting under the state lock keeps the event ordered against
+    /// wait for the hangup. Emitting under the state lock keeps the event ordered against
     /// removal sites, which read `announced` to decide whether a
     /// `PeerDisconnected` is owed (`emit` never blocks, so holding the lock is
     /// safe).
@@ -375,6 +362,7 @@ impl SyncManager {
         match state.connections.get_mut(&key) {
             Some(handle) if handle.generation == generation => {
                 handle.announced = true;
+                handle.replaced = None;
                 tracing::info!(peer = %peer.device_id, name = %peer.device_name, scope = %peer.scope, "peer connected");
                 self.emit(SyncEvent::PeerConnected {
                     device_id: peer.device_id.clone(),
@@ -441,9 +429,13 @@ async fn next_frame(conn: &Registered<'_>, stream: &mut SecureStream) -> Option<
     }
 }
 
-/// Whether the peer's first frame after its HELLO is ACCEPT, which says it took our HELLO.
-async fn await_accept(conn: &Registered<'_>, stream: &mut SecureStream) -> bool {
-    match next_frame(conn, stream).await {
+/// Accepts the peer, and returns whether it accepts us: whether its first frame after its HELLO
+/// is ACCEPT.
+async fn exchange_accepts(conn: &Registered<'_>, socket: &mut SecureSocket) -> bool {
+    if socket.sink.send(&frames::accept()).await.is_err() {
+        return false;
+    }
+    match next_frame(conn, &mut socket.stream).await {
         Some(Frame::Accept) => true,
         Some(other) => {
             tracing::warn!(peer = %conn.peer.device_id, frame = other.name(), "expected ACCEPT after HELLO; dropping connection");
