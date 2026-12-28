@@ -1,5 +1,6 @@
 [package]
 name = "yoink-core"
+description = "Bounded clipboard history, entries and shared types of yoink"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

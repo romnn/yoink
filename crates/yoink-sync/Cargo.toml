@@ -1,5 +1,6 @@
 [package]
 name = "yoink-sync"
+description = "Sync protocol, trust model and connections between yoink devices"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

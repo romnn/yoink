@@ -1,5 +1,6 @@
 [package]
 name = "yoink-clipboard"
+description = "Watches and writes the OS clipboard for yoink"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

@@ -25,7 +25,12 @@ trust the LAN, and every device ends up with the same in-memory shared history.
 
 ## Install
 
+Pick one:
+
 ```sh
+# With Homebrew, on macOS and Linux
+brew install --cask romnn/tap/yoink
+
 # From source, which compiles it and takes a few minutes
 cargo install --locked --git https://github.com/romnn/yoink yoink
 ```
