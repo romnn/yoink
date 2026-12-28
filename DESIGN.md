@@ -95,6 +95,7 @@ once: 64 from one address and 192 in total, whatever they are for. Further ones
 are closed right away. Two devices can therefore share at most 63 rooms next to
 the personal clipboard. The limit goes by address because ids are free to make.
 It keeps one busy device from locking out the others, but not one that takes
-several addresses. This machine is not limited, so its own web UI always works.
+several addresses. This machine is not limited, so the others leave room for its
+own web UI.
 
 On the roadmap: optional room codes, so that a room can be closed to strangers.
