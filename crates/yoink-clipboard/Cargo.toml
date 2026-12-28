@@ -28,3 +28,6 @@ rustix = { workspace = true }
 thiserror = { workspace = true }
 wl-clipboard-rs = { workspace = true }
 x11rb = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { workspace = true }

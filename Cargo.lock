@@ -2186,6 +2186,7 @@ dependencies = [
  "arboard",
  "clipboard-win",
  "objc2-app-kit",
+ "objc2-foundation",
  "rustix",
  "thiserror",
  "tokio",
