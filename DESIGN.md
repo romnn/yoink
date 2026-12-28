@@ -92,8 +92,9 @@ new key, makes blocking weaker than pairing.
 
 Any device on the network can open sync connections, so only so many may be open
 at once: 64 from one address and 192 in total. Further ones are refused before
-they cost a handshake. The limit goes by address because ids are free to make. It
-keeps one busy device from locking out the others, but not one that takes several
-addresses.
+they cost a handshake. Two devices can therefore share at most 63 rooms. The
+limit goes by address because ids are free to make. It keeps one busy device from
+locking out the others, but not one that takes several addresses. It does not
+cover TCP connections that never ask to sync.
 
 On the roadmap: optional room codes, so that a room can be closed to strangers.

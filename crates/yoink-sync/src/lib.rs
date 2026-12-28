@@ -115,7 +115,7 @@ mod inbound;
 mod secure;
 mod socket;
 
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use inbound::InboundSlots;
 use parking_lot::Mutex;
@@ -601,8 +601,10 @@ impl SyncManager {
         address: IpAddr,
     ) -> Response {
         let Some(slot) = self.inbound.claim(address) else {
-            tracing::warn!(%address, "too many connections; refusing another");
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            tracing::debug!(%address, "too many connections; refusing another");
+            // Otherwise the refused socket would stay open for another request.
+            let close = [(header::CONNECTION, "close")];
+            return (StatusCode::SERVICE_UNAVAILABLE, close).into_response();
         };
         let manager = Arc::clone(self);
         upgrade
