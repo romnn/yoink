@@ -281,7 +281,7 @@ impl App {
                 // matches then.
                 Some(event) = ch.discovery.recv() => self.on_discovery(event),
                 Some(event) = ch.sync.recv() => self.on_sync(&event),
-                Some(command) = ch.command.recv() => self.on_command(command),
+                Some(command) = ch.command.recv() => self.on_command(command).await,
                 _ = flush.tick() => self.flush_config().await,
                 result = &mut ctrl_c => {
                     if let Err(err) = result {
@@ -436,10 +436,10 @@ impl App {
         self.notify_ui();
     }
 
-    fn on_command(&mut self, command: AppCommand) {
+    async fn on_command(&mut self, command: AppCommand) {
         match command {
             AppCommand::SetDeviceTrusted { device_id, trusted } => {
-                self.sync.set_trusted(&device_id, trusted);
+                self.sync.set_trusted(&device_id, trusted).await;
                 self.persist_trust(&device_id, trusted);
                 self.persist_config();
                 self.notify_ui();
@@ -484,7 +484,7 @@ impl App {
                 }
             }
             AppCommand::JoinRoom { name } => self.join_room(&name),
-            AppCommand::LeaveRoom { name } => self.leave_room(&name),
+            AppCommand::LeaveRoom { name } => self.leave_room(&name).await,
         }
     }
 
@@ -540,7 +540,7 @@ impl App {
         self.notify_ui();
     }
 
-    fn leave_room(&mut self, name: &str) {
+    async fn leave_room(&mut self, name: &str) {
         // Sanitize for symmetry with join: the UI may echo back whatever
         // form it had.
         let Some(name) = sanitize_room_name(name) else {
@@ -554,7 +554,7 @@ impl App {
         let scope = Scope::room(&name);
         // Stop sync (hangs up the room's connections) and the forwarder, then
         // drop the doc. Nothing is persisted — leaving discards the history.
-        self.sync.leave_room(&name);
+        self.sync.leave_room(&name).await;
         if let Some(forwarder) = self.forwarders.remove(&scope) {
             forwarder.abort();
         }

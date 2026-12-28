@@ -6,6 +6,8 @@
   in total are open at once.
 - **yoink builds from source for the CPU it runs on.** `target-cpu=native` failed on CPUs with
   AVX-512 IFMA.
+- **Nothing more reaches a device once you have blocked it, or a room once you have left it.** An
+  entry that was just being sent could still arrive.
 
 ## v0.1.2
 
