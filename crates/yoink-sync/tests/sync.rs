@@ -648,7 +648,7 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
         );
     }
 
-    b.manager.set_trusted(&id("aaa"), true);
+    b.manager.set_trusted(&id("aaa"), true).await;
     assert!(b.manager.is_trusted(&id("aaa")));
     assert!(b.manager.blocked().is_empty());
     expect_event(
@@ -693,14 +693,14 @@ async fn entries_of_a_blocked_device_stay_out_when_another_passes_them_on() {
     wait_for("the entry of a to reach b", || has(&b.doc, "from a")).await;
     assert_eq!(texts(&b.doc), ["from c", "from b", "from a"]);
 
-    a.manager.set_trusted(&id("ccc"), true);
+    a.manager.set_trusted(&id("ccc"), true).await;
     wait_for("c to hand over what it had shared", || {
         has(&a.doc, "from c")
     })
     .await;
     assert_eq!(texts(&a.doc), ["from c", "from b", "from a"]);
 
-    a.manager.set_trusted(&id("ccc"), false);
+    a.manager.set_trusted(&id("ccc"), false).await;
     assert_eq!(texts(&a.doc), ["from b", "from a"]);
 }
 
@@ -722,7 +722,7 @@ async fn unpair_hangs_up_and_both_sides_observe_disconnect() {
     .await;
 
     // B unpairs A; A only finds out through the socket closing.
-    b.manager.set_trusted(&id("aaa"), false);
+    b.manager.set_trusted(&id("aaa"), false).await;
 
     expect_event(&mut b.events, disconnected_event("aaa", Scope::Devices)).await;
     expect_event(&mut a.events, disconnected_event("bbb", Scope::Devices)).await;
@@ -747,12 +747,12 @@ async fn dialer_reconnects_after_peer_returns() {
     )
     .await;
 
-    b.manager.set_trusted(&id("aaa"), false);
+    b.manager.set_trusted(&id("aaa"), false).await;
     expect_event(&mut a.events, disconnected_event("bbb", Scope::Devices)).await;
 
     // Once B pairs A again, A's backoff dialer must re-establish the
     // connection without any new discovery event.
-    b.manager.set_trusted(&id("aaa"), true);
+    b.manager.set_trusted(&id("aaa"), true).await;
     expect_event(
         &mut a.events,
         connected_event("bbb", "device-bbb", Scope::Devices),
@@ -1132,7 +1132,7 @@ async fn leave_room_hangs_up_and_stops_room_sync() {
     let a_room = a.docs.get(&room).unwrap();
     let b_room = b.docs.get(&room).unwrap();
 
-    b.manager.leave_room("attic");
+    b.manager.leave_room("attic").await;
     expect_event(&mut b.events, disconnected_event("aaa", room.clone())).await;
     expect_event(&mut a.events, disconnected_event("bbb", room.clone())).await;
     wait_for("both sides drop the room connection", || {
@@ -1289,7 +1289,7 @@ async fn unpairing_hangs_up_a_replaced_connection_too() {
         .await
         .expect("introduction");
 
-    a.manager.set_trusted(&id("zzz"), false);
+    a.manager.set_trusted(&id("zzz"), false).await;
     assert!(raw_closed(&mut old).await);
     assert!(raw_closed(&mut new).await);
 }
@@ -1759,6 +1759,91 @@ async fn peer_that_never_accepts_is_hung_up() {
     assert!(a.manager.connected(&Scope::Devices).is_empty());
     if let Ok(event) = a.events.try_recv() {
         panic!("a peer that never accepted must not be announced: {event:?}");
+    }
+}
+
+/// Waits until the server has written something that `client` has not read yet.
+async fn raw_unread(client: &mut RawClient) -> bool {
+    let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = client.socket.get_ref() else {
+        return false;
+    };
+    let unread = tokio::time::timeout(TIMEOUT, tcp.peek(&mut [0])).await;
+    matches!(unread, Ok(Ok(1)))
+}
+
+/// Blocking a device and leaving a room both cut off an entry that is still being sent.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    windows,
+    ignore = "Windows takes an entry of any size into its send buffer at once, so none is ever cut off"
+)]
+async fn an_entry_being_sent_stops_with_the_revocation() {
+    for scope in [Scope::Devices, Scope::room("attic")] {
+        let a = stack_with_rooms("aaa", &["zzz"], &["attic"])
+            .await
+            .expect("test stack");
+        let mut client = raw_connect(a.addr, "zzz").await.expect("connect");
+        raw_handshake(&mut client, "raw", &scope.to_string())
+            .await
+            .expect("handshake");
+
+        // JSON spends six bytes on each of these characters, so the frame is larger than what
+        // the network buffers take while the client reads nothing.
+        let text = "\u{1}".repeat(ClipEntry::max_text_bytes(&a.device));
+        let doc = a.docs.get(&scope).unwrap();
+        doc.add_entry(&a.device, text).unwrap();
+        assert!(raw_unread(&mut client).await);
+
+        // It does not wait for the peer, which still reads nothing.
+        let revocation = async {
+            match &scope {
+                Scope::Devices => a.manager.set_trusted(&id("zzz"), false).await,
+                Scope::Room(name) => a.manager.leave_room(name).await,
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), revocation)
+            .await
+            .expect("revocation");
+
+        // The rest of the entry never follows, although the client now reads.
+        let rest = tokio::time::timeout(TIMEOUT, async {
+            while let Some(Ok(message)) = client.socket.next().await {
+                assert!(!message.is_binary(), "an entry arrived in {scope}");
+            }
+        });
+        rest.await.expect("the server closes the socket");
+    }
+}
+
+/// The history no longer changes once the peer it came from is blocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_entry_is_taken_in_after_the_revocation() {
+    for round in 0..5 {
+        let a = trusting_stack("aaa").await.expect("test stack");
+        let mut client = raw_connect(a.addr, "zzz").await.expect("connect");
+        raw_handshake(&mut client, "raw", "devices")
+            .await
+            .expect("handshake");
+        // Entries of a device that stays trusted, which the blocked one passes on.
+        // They are large, so the server is likely busy with one at the moment of the revocation.
+        let flood = tokio::spawn(async move {
+            for seq in 1..1_000 {
+                let entry = peer_entry("ccc", seq, "x".repeat(MAX_ENTRY_BYTES / 16));
+                raw_send(&mut client, entry_frame(&entry)).await;
+            }
+        });
+        wait_for("the first entries", || !a.doc.entries().is_empty()).await;
+
+        a.manager.set_trusted(&id("zzz"), false).await;
+        let newest = a.doc.latest().map(|entry| entry.seq);
+        flood.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(
+            a.doc.latest().map(|entry| entry.seq),
+            newest,
+            "round {round}"
+        );
     }
 }
 

@@ -6,6 +6,8 @@
   in total are open at once.
 - **yoink builds from source for the CPU it runs on.** `target-cpu=native` failed on CPUs with
   AVX-512 IFMA.
+- **Blocking a device or leaving a room stops sending at once.** yoink used to finish sending an entry
+  first, and could still take one in.
 
 ## v0.1.2
 

@@ -154,7 +154,7 @@ impl SyncManager {
     ) -> ConnectionOutcome {
         let introduction = self.introduce(socket, dialed.as_ref());
         let introduced = tokio::time::timeout(INTRODUCTION_TIMEOUT, introduction).await;
-        let Some(Introduced { mut socket, peer }) = introduced.ok().flatten() else {
+        let Some(Introduced { socket, peer }) = introduced.ok().flatten() else {
             return ConnectionOutcome::Failed;
         };
         // From here on `peer.scope` is the connection's scope: it is what an
@@ -235,7 +235,7 @@ impl SyncManager {
                 {
                     state.dialers.remove(&key);
                 }
-                (Ok(doc), keepalive)
+                (Ok((doc, state.open_socket(&key))), keepalive)
             } else {
                 // A joined room is guaranteed a doc by join_room, so a miss
                 // means the app tore the doc down mid-leave. Refuse rather
@@ -244,8 +244,9 @@ impl SyncManager {
                 (Err("no document for scope"), keepalive)
             }
         };
-        let doc = match verdict {
-            Ok(doc) => doc,
+        // Dropped after the socket, see `State::open_sockets`.
+        let (doc, _open_socket) = match verdict {
+            Ok(registered) => registered,
             Err(reason) => {
                 tracing::info!(peer = %peer.device_id, scope = %peer.scope, reason, "closing socket after handshake");
                 close_socket(socket).await;
@@ -262,9 +263,7 @@ impl SyncManager {
             generation,
             keepalive,
         };
-        let accepted = self.pump(&registered, &mut socket, hangup_rx).await;
-
-        close_socket(socket).await;
+        let accepted = self.pump(&registered, socket, hangup_rx).await;
         self.finish_connection(&key, generation);
         if accepted {
             ConnectionOutcome::Established
@@ -280,7 +279,8 @@ impl SyncManager {
         })
     }
 
-    /// Runs a registered connection until it ends or the registry drops its `hangup`.
+    /// Runs a registered connection until it ends or the registry drops its `hangup`, and gives
+    /// up its socket.
     ///
     /// Returns whether the peer accepted us, which its ACCEPT says.
     /// Entries then flow in both directions at once.
@@ -292,31 +292,34 @@ impl SyncManager {
     async fn pump(
         &self,
         conn: &Registered<'_>,
-        socket: &mut SecureSocket,
+        mut socket: SecureSocket,
         mut hangup: oneshot::Receiver<Infallible>,
     ) -> bool {
-        // The peer sends ACCEPT as soon as it has validated our HELLO, so it is due as
-        // promptly as a HELLO.
-        let accepted = tokio::select! {
-            // The hangup is looked at first, so a connection that the registry let go of
-            // says nothing more to its peer.
-            biased;
-            _ = &mut hangup => false,
-            accepted = tokio::time::timeout(INTRODUCTION_TIMEOUT, exchange_accepts(conn, socket)) => {
-                accepted.unwrap_or(false)
+        let mut accepted = false;
+        let exchange = async {
+            // The peer sends ACCEPT as soon as it has validated our HELLO, so it is due as
+            // promptly as a HELLO.
+            let accepts = exchange_accepts(conn, &mut socket);
+            accepted = tokio::time::timeout(INTRODUCTION_TIMEOUT, accepts)
+                .await
+                .unwrap_or(false);
+            if accepted {
+                self.announce(conn.peer, conn.generation);
+                tokio::select! {
+                    () = self.receive_entries(conn, &mut socket.stream) => {}
+                    () = send_entries(conn, &mut socket.sink) => {}
+                }
             }
+            close_socket(socket).await;
         };
-        if !accepted {
-            return false;
-        }
-        self.announce(conn.peer, conn.generation);
         tokio::select! {
+            // A hangup drops the socket as it is.
+            // Closing it properly would first send the rest of an interrupted entry.
             biased;
             _ = &mut hangup => {}
-            () = self.receive_entries(conn, &mut socket.stream) => {}
-            () = send_entries(conn, &mut socket.sink) => {}
+            () = exchange => {}
         }
-        true
+        accepted
     }
 
     /// Takes the peer's entries in until the connection ends or the peer breaks the protocol.

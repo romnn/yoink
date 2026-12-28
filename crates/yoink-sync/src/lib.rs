@@ -254,6 +254,11 @@ struct State {
     announce_rooms: bool,
     peers: HashMap<String, PeerInfo>,
     connections: HashMap<ConnKey, ConnectionHandle>,
+    /// Lets a revocation wait until the sockets that `connections` let go of are gone.
+    ///
+    /// Each registered connection holds a receiver as long as it has its socket, so the sender
+    /// of a peer and scope is closed once none is left.
+    open_sockets: HashMap<ConnKey, watch::Sender<()>>,
     dialers: HashMap<ConnKey, DialerHandle>,
     keepalive: Keepalive,
 }
@@ -268,6 +273,15 @@ impl State {
         } else {
             !self.blocked.contains(device_id)
         }
+    }
+
+    /// Notes a socket in [`Self::open_sockets`] until the returned receiver is dropped.
+    fn open_socket(&mut self, key: &ConnKey) -> watch::Receiver<()> {
+        self.open_sockets.retain(|_, sockets| !sockets.is_closed());
+        self.open_sockets
+            .entry(key.clone())
+            .or_default()
+            .subscribe()
     }
 
     /// The joined rooms that peers can learn of from our announcement.
@@ -390,9 +404,12 @@ impl SyncManager {
     /// becoming trusted dials if the peer is currently discovered (and the
     /// dial rule elects us). Room connections to the same device are
     /// unaffected either way — trust does not govern rooms.
-    pub fn set_trusted(&self, device_id: &str, trusted: bool) {
+    ///
+    /// Once this completes for a distrusted device, no entry is sent to it or
+    /// taken in from it in the `devices` scope any more.
+    pub async fn set_trusted(&self, device_id: &str, trusted: bool) {
         let key: ConnKey = (device_id.to_string(), Scope::Devices);
-        {
+        let sockets = {
             let mut state = self.state.lock();
             if state.require_pairing {
                 if trusted {
@@ -405,15 +422,20 @@ impl SyncManager {
             } else {
                 state.blocked.insert(device_id.to_string());
             }
-            if !state.devices_trusted(device_id) {
+            if state.devices_trusted(device_id) {
+                None
+            } else {
                 // Now distrusted: drop the live connection and stop dialing.
                 self.docs.devices().remove_entries_of(device_id);
                 state.dialers.remove(&key);
                 self.disconnect(&mut state, &key);
-                return;
+                state.open_sockets.remove(&key)
             }
+        };
+        if let Some(sockets) = sockets {
+            sockets.closed().await;
         }
-        // Now trusted: dial if the peer is discovered and the rule elects us.
+        // A no-op unless the device is now trusted, discovered and ours to dial.
         self.maybe_spawn_dialer(device_id, &Scope::Devices);
     }
 
@@ -520,23 +542,35 @@ impl SyncManager {
     /// its connections (each announced one emits a
     /// [`SyncEvent::PeerDisconnected`] carrying the room scope). Subsequent
     /// inbound HELLOs for the room are refused until it is joined again.
-    pub fn leave_room(&self, name: &str) {
+    ///
+    /// Once this completes, no entry of the room is sent or taken in any more.
+    pub async fn leave_room(&self, name: &str) {
         let scope = Scope::room(name);
-        let mut state = self.state.lock();
-        if !state.joined.remove(name) {
-            return;
-        }
-        state
-            .dialers
-            .retain(|(_, dialer_scope), _| *dialer_scope != scope);
-        let connection_keys: Vec<ConnKey> = state
-            .connections
-            .keys()
-            .filter(|(_, connection_scope)| *connection_scope == scope)
-            .cloned()
-            .collect();
-        for key in &connection_keys {
-            self.disconnect(&mut state, key);
+        let open_sockets: Vec<watch::Sender<()>> = {
+            let mut state = self.state.lock();
+            if !state.joined.remove(name) {
+                return;
+            }
+            state
+                .dialers
+                .retain(|(_, dialer_scope), _| *dialer_scope != scope);
+            let connection_keys: Vec<ConnKey> = state
+                .connections
+                .keys()
+                .filter(|(_, connection_scope)| *connection_scope == scope)
+                .cloned()
+                .collect();
+            for key in &connection_keys {
+                self.disconnect(&mut state, key);
+            }
+            state
+                .open_sockets
+                .extract_if(|(_, socket_scope), _| *socket_scope == scope)
+                .map(|(_, sockets)| sockets)
+                .collect()
+        };
+        for sockets in open_sockets {
+            sockets.closed().await;
         }
     }
 
@@ -651,6 +685,43 @@ impl SyncManager {
             // Never announced: a refused/failed handshake, not a real
             // session — logging it as a disconnect reads like flapping.
             tracing::debug!(peer = %device_id, %scope, "connection closed before announcement");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When a replacement ends early, the registry lets go of the connection before it too,
+    /// whose socket can still be open for a moment.
+    #[tokio::test]
+    async fn a_revocation_waits_for_a_socket_without_a_registered_connection() {
+        let rooms = RoomSettings {
+            joined: HashSet::from(["attic".to_string()]),
+            announce: true,
+        };
+        let (manager, _events) = SyncManager::new(
+            Arc::new(DocSet::new()),
+            DeviceKey::from_bytes([1; 32]),
+            "device".into(),
+            TrustSettings::default(),
+            &rooms,
+        );
+        for scope in [Scope::Devices, Scope::room("attic")] {
+            let mut revocation = std::pin::pin!(async {
+                match &scope {
+                    Scope::Devices => manager.set_trusted("peer", false).await,
+                    Scope::Room(name) => manager.leave_room(name).await,
+                }
+            });
+            {
+                let key = ("peer".to_string(), scope.clone());
+                let _socket = manager.state.lock().open_socket(&key);
+                assert!(futures_util::poll!(&mut revocation).is_pending());
+            }
+            // The socket is gone now.
+            revocation.await;
         }
     }
 }
