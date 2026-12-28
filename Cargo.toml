@@ -57,7 +57,9 @@ wl-clipboard-rs = "0.9.5"
 axum = { version = "0.8.9", features = ["ws"] }
 clap = { version = "4.6.1", features = ["derive"] }
 clipboard-win = "5.5.0"
-curve25519-dalek = { version = "5.1.0", default-features = false }
+# Its code for CPUs with AVX-512 IFMA, which `target-cpu=native` can select, does not compile
+# without `precomputed-tables`.
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["precomputed-tables"] }
 directories = "6.0.0"
 futures-util = "0.3.32"
 gethostname = "1.1.0"
