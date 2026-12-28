@@ -58,5 +58,11 @@ jobs:
       # They replace what is on the clipboard, so `task test` leaves them out.
       - name: OS clipboard tests
         run: ${{ runner.os == 'Linux' && 'xvfb-run ' || '' }}task test:clipboard
+      - name: TEMPORARY clipboard tests, repeated
+        if: always()
+        run: ${{ runner.os == 'Linux' && 'xvfb-run ' || '' }}cargo nextest run -p yoink-clipboard --run-ignored ignored-only --stress-count 300 --no-fail-fast
+      - name: TEMPORARY whole suite, repeated
+        if: always()
+        run: cargo nextest run --workspace --all-targets --stress-count 10 --no-fail-fast
       - name: Doc-tests
         run: task test:doc
