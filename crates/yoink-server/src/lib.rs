@@ -80,13 +80,17 @@
 //! personal clipboard if it was longer than that.
 
 mod access;
+mod connections;
 mod remote;
 mod routes;
 mod same_origin;
 mod state_json;
 
 pub use access::{RemoteAccess, RemoteAuth, UiAccess, UiToken};
+pub use connections::ConnectionLimits;
 
+use axum::serve::ListenerExt as _;
+use connections::Connection;
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -154,6 +158,8 @@ pub struct ServerCtx {
 ///
 /// `access` decides who besides this machine may use the web UI and API; `/sync` is
 /// reachable from the network regardless.
+/// `limits` bounds the connections of other machines, together with every other listener that
+/// was handed a clone of it.
 ///
 /// # Errors
 ///
@@ -163,8 +169,12 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     ctx: ServerCtx,
     access: UiAccess,
+    limits: ConnectionLimits,
 ) -> anyhow::Result<()> {
     let app = routes::router(ctx, access);
+    let listener = limits
+        .apply_to(listener)
+        .tap_io(Connection::notice_a_dead_peer);
     // Connect info is what lets the access guard tell local browsers apart
     // from LAN peers, so it must be wired in here and not be optional.
     axum::serve(
