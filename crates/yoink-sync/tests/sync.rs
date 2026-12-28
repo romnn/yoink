@@ -119,6 +119,7 @@ async fn stack_with(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
         let _ = axum::serve(listener, app).await;
     });
 
@@ -135,9 +136,10 @@ async fn stack_with(
 
 async fn sync_route(
     axum::extract::State(manager): axum::extract::State<Arc<SyncManager>>,
+    axum::extract::ConnectInfo(client): axum::extract::ConnectInfo<SocketAddr>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> axum::response::Response {
-    manager.accept(ws)
+    manager.accept(ws, client.ip())
 }
 
 fn peer_info(stack: &Stack) -> PeerInfo {
@@ -1757,4 +1759,30 @@ async fn peer_that_never_accepts_is_hung_up() {
     if let Ok(event) = a.events.try_recv() {
         panic!("a peer that never accepted must not be announced: {event:?}");
     }
+}
+
+/// A device that opens connections without end is refused, and let in again once it closes some.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_from_one_address_are_limited() {
+    let a = stack("aaa", &["zzz"]).await.expect("test stack");
+    // They never introduce themselves, so each stays open until the server gives up on it.
+    let mut idle = Vec::new();
+    while let Some(socket) = raw_socket(a.addr).await {
+        idle.push(socket);
+        assert!(idle.len() <= 64, "no limit");
+    }
+    assert_eq!(idle.len(), 64);
+
+    idle.clear();
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let mut client = loop {
+        if let Some(client) = raw_connect(a.addr, "zzz").await {
+            break client;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "still refused");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    raw_handshake(&mut client, "raw", "devices")
+        .await
+        .expect("handshake");
 }

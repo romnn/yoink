@@ -111,15 +111,19 @@
 mod connection;
 mod dialer;
 mod frames;
+mod inbound;
 mod secure;
 mod socket;
 
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use inbound::InboundSlots;
 use parking_lot::Mutex;
 pub use secure::DeviceKey;
 use socket::PeerSocket;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -195,6 +199,7 @@ pub struct SyncManager {
     /// Proves to peers that `device.id` is ours.
     key: DeviceKey,
     state: Mutex<State>,
+    inbound: InboundSlots,
     events: mpsc::Sender<SyncEvent>,
     /// Lets `&self` methods hand a manager reference to spawned tasks
     /// without forcing `self: &Arc<Self>` on them.
@@ -355,6 +360,7 @@ impl SyncManager {
                 announce_rooms: rooms.announce,
                 ..State::default()
             }),
+            inbound: InboundSlots::default(),
             events: events_tx,
             self_ref: weak.clone(),
             generation: AtomicU64::new(0),
@@ -583,14 +589,28 @@ impl SyncManager {
     /// upgrade request here. The connection's scope is whatever the peer's
     /// HELLO asks for.
     ///
+    /// Refused right away when `address`, which the request comes from, or all
+    /// of them together have too many connections open. A device that dials
+    /// tries again later.
+    ///
     /// The WebSocket is capped at [`MAX_MESSAGE_BYTES`], since nothing a peer
     /// sends is trusted before its HELLO is validated.
-    pub fn accept(self: &Arc<Self>, upgrade: axum::extract::ws::WebSocketUpgrade) -> Response {
+    pub fn accept(
+        self: &Arc<Self>,
+        upgrade: axum::extract::ws::WebSocketUpgrade,
+        address: IpAddr,
+    ) -> Response {
+        let Some(slot) = self.inbound.claim(address) else {
+            tracing::warn!(%address, "too many connections; refusing another");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
         let manager = Arc::clone(self);
         upgrade
             .max_message_size(MAX_MESSAGE_BYTES)
             .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
+                // Held until the socket is closed.
+                let _slot = slot;
                 manager
                     .run_connection(PeerSocket::inbound(socket), None)
                     .await;
