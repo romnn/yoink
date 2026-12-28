@@ -688,3 +688,40 @@ impl SyncManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When a replacement ends early, the registry lets go of the connection before it too,
+    /// whose socket can still be open for a moment.
+    #[tokio::test]
+    async fn a_revocation_waits_for_a_socket_without_a_registered_connection() {
+        let rooms = RoomSettings {
+            joined: HashSet::from(["attic".to_string()]),
+            announce: true,
+        };
+        let (manager, _events) = SyncManager::new(
+            Arc::new(DocSet::new()),
+            DeviceKey::from_bytes([1; 32]),
+            "device".into(),
+            TrustSettings::default(),
+            &rooms,
+        );
+        for scope in [Scope::Devices, Scope::room("attic")] {
+            let mut revocation = std::pin::pin!(async {
+                match &scope {
+                    Scope::Devices => manager.set_trusted("peer", false).await,
+                    Scope::Room(name) => manager.leave_room(name).await,
+                }
+            });
+            {
+                let key = ("peer".to_string(), scope.clone());
+                let _socket = manager.state.lock().open_socket(&key);
+                assert!(futures_util::poll!(&mut revocation).is_pending());
+            }
+            // The socket is gone now.
+            revocation.await;
+        }
+    }
+}
