@@ -1,5 +1,6 @@
 [package]
 name = "yoink-discovery"
+description = "mDNS discovery of the yoink devices on the local network"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

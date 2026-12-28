@@ -1,5 +1,6 @@
 [package]
 name = "yoink"
+description = "A zero-setup shared clipboard for your local network"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

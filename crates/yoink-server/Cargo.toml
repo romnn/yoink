@@ -1,5 +1,6 @@
 [package]
 name = "yoink-server"
+description = "HTTP server and web UI of yoink"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
