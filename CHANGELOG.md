@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Other devices can no longer open connections without limit.** At most 64 from one address and 192
+  in total are open at once.
+
 ## v0.1.2
 
 The first release with prebuilt binaries and a Homebrew cask.

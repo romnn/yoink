@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -119,6 +120,7 @@ async fn stack_with(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
         let _ = axum::serve(listener, app).await;
     });
 
@@ -135,9 +137,10 @@ async fn stack_with(
 
 async fn sync_route(
     axum::extract::State(manager): axum::extract::State<Arc<SyncManager>>,
+    axum::extract::ConnectInfo(client): axum::extract::ConnectInfo<SocketAddr>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> axum::response::Response {
-    manager.accept(ws)
+    manager.accept(ws, client.ip())
 }
 
 fn peer_info(stack: &Stack) -> PeerInfo {
@@ -1756,5 +1759,50 @@ async fn peer_that_never_accepts_is_hung_up() {
     assert!(a.manager.connected(&Scope::Devices).is_empty());
     if let Ok(event) = a.events.try_recv() {
         panic!("a peer that never accepted must not be announced: {event:?}");
+    }
+}
+
+/// A device that opens connections without end is refused, and let in again once it closes some.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_from_one_address_are_limited() {
+    let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
+    // An established connection counts like those that never introduce themselves.
+    let mut established = raw_connect(a.addr, "zzz").await.expect("connect");
+    raw_handshake(&mut established, "raw", "devices")
+        .await
+        .expect("handshake");
+    expect_event(&mut a.events, connected_event("zzz", "raw", Scope::Devices)).await;
+    let mut idle = Vec::new();
+    for _ in 1..64 {
+        idle.push(raw_socket(a.addr).await.expect("a free slot"));
+    }
+
+    // The server refuses the next one, and closes the socket that asked.
+    let mut refused = tokio::net::TcpStream::connect(a.addr)
+        .await
+        .expect("connect");
+    let request = [
+        "GET /sync HTTP/1.1",
+        "Host: localhost",
+        "Connection: Upgrade",
+        "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "\r\n",
+    ]
+    .join("\r\n");
+    refused.write_all(request.as_bytes()).await.expect("send");
+    let mut response = String::new();
+    tokio::time::timeout(TIMEOUT, refused.read_to_string(&mut response))
+        .await
+        .expect("the server closes the socket")
+        .expect("response");
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+
+    idle.clear();
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while raw_socket(a.addr).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "still refused");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
