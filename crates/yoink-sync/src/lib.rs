@@ -254,6 +254,11 @@ struct State {
     announce_rooms: bool,
     peers: HashMap<String, PeerInfo>,
     connections: HashMap<ConnKey, ConnectionHandle>,
+    /// Lets a revocation wait until the sockets that `connections` let go of are gone.
+    ///
+    /// Each registered connection holds a receiver as long as it has its socket, so the sender
+    /// of a peer and scope is closed once none is left.
+    open_sockets: HashMap<ConnKey, watch::Sender<()>>,
     dialers: HashMap<ConnKey, DialerHandle>,
     keepalive: Keepalive,
 }
@@ -268,6 +273,15 @@ impl State {
         } else {
             !self.blocked.contains(device_id)
         }
+    }
+
+    /// Notes a socket in [`Self::open_sockets`] until the returned receiver is dropped.
+    fn open_socket(&mut self, key: &ConnKey) -> watch::Receiver<()> {
+        self.open_sockets.retain(|_, sockets| !sockets.is_closed());
+        self.open_sockets
+            .entry(key.clone())
+            .or_default()
+            .subscribe()
     }
 
     /// The joined rooms that peers can learn of from our announcement.
@@ -321,11 +335,6 @@ struct ConnectionHandle {
     /// connection.
     /// If the old one closed earlier, the peer could take that for a disconnect.
     replaced: Option<oneshot::Sender<Infallible>>,
-    /// Closed once no connection of this peer and scope has a socket any more, since each holds
-    /// a receiver as long as it does.
-    ///
-    /// It passes from a replaced connection to the new one, so it covers them all.
-    open: watch::Sender<()>,
 }
 
 struct DialerHandle {
@@ -400,7 +409,7 @@ impl SyncManager {
     /// taken in from it in the `devices` scope any more.
     pub async fn set_trusted(&self, device_id: &str, trusted: bool) {
         let key: ConnKey = (device_id.to_string(), Scope::Devices);
-        let revoked = {
+        let sockets = {
             let mut state = self.state.lock();
             if state.require_pairing {
                 if trusted {
@@ -419,11 +428,12 @@ impl SyncManager {
                 // Now distrusted: drop the live connection and stop dialing.
                 self.docs.devices().remove_entries_of(device_id);
                 state.dialers.remove(&key);
-                self.disconnect(&mut state, &key)
+                self.disconnect(&mut state, &key);
+                state.open_sockets.remove(&key)
             }
         };
-        if let Some(open) = revoked {
-            open.closed().await;
+        if let Some(sockets) = sockets {
+            sockets.closed().await;
         }
         // A no-op unless the device is now trusted, discovered and ours to dial.
         self.maybe_spawn_dialer(device_id, &Scope::Devices);
@@ -536,7 +546,7 @@ impl SyncManager {
     /// Once this completes, no entry of the room is sent or taken in any more.
     pub async fn leave_room(&self, name: &str) {
         let scope = Scope::room(name);
-        let revoked: Vec<watch::Sender<()>> = {
+        let open_sockets: Vec<watch::Sender<()>> = {
             let mut state = self.state.lock();
             if !state.joined.remove(name) {
                 return;
@@ -550,13 +560,17 @@ impl SyncManager {
                 .filter(|(_, connection_scope)| *connection_scope == scope)
                 .cloned()
                 .collect();
-            connection_keys
-                .iter()
-                .filter_map(|key| self.disconnect(&mut state, key))
+            for key in &connection_keys {
+                self.disconnect(&mut state, key);
+            }
+            state
+                .open_sockets
+                .extract_if(|(_, socket_scope), _| *socket_scope == scope)
+                .map(|(_, sockets)| sockets)
                 .collect()
         };
-        for open in revoked {
-            open.closed().await;
+        for sockets in open_sockets {
+            sockets.closed().await;
         }
     }
 
@@ -656,9 +670,10 @@ impl SyncManager {
     ///
     /// The handle is dropped here, under the state lock that `state` was borrowed from.
     /// A handle taken out of the lock would keep sockets open that no revocation can find.
-    /// What is returned only tells when those sockets are gone, see [`ConnectionHandle::open`].
-    fn disconnect(&self, state: &mut State, key: &ConnKey) -> Option<watch::Sender<()>> {
-        let handle = state.connections.remove(key)?;
+    fn disconnect(&self, state: &mut State, key: &ConnKey) {
+        let Some(handle) = state.connections.remove(key) else {
+            return;
+        };
         let (device_id, scope) = key;
         if handle.announced {
             tracing::info!(peer = %device_id, %scope, "peer disconnected");
@@ -671,6 +686,5 @@ impl SyncManager {
             // session — logging it as a disconnect reads like flapping.
             tracing::debug!(peer = %device_id, %scope, "connection closed before announcement");
         }
-        Some(handle.open)
     }
 }

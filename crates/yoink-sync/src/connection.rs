@@ -9,7 +9,7 @@ use crate::{ConnKey, ConnectionHandle, Keepalive, SyncEvent, SyncManager};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use yoink_core::{ClipDoc, ClipEntry, Scope, TooLarge};
 
@@ -210,14 +210,10 @@ impl SyncManager {
                 // announcing itself.
                 // The new entry keeps the old socket open, and lets go of the one before it.
                 let displaced = state.connections.remove(&key);
-                let (announced, replaced, open) = match displaced {
-                    Some(old) => {
-                        tracing::info!(peer = %peer.device_id, scope = %peer.scope, "new connection takes over");
-                        (old.announced, Some(old.hangup), old.open)
-                    }
-                    None => (false, None, watch::Sender::new(())),
-                };
-                let holds_open = open.subscribe();
+                let announced = displaced.as_ref().is_some_and(|old| old.announced);
+                if displaced.is_some() {
+                    tracing::info!(peer = %peer.device_id, scope = %peer.scope, "new connection takes over");
+                }
                 state.connections.insert(
                     key.clone(),
                     ConnectionHandle {
@@ -225,8 +221,7 @@ impl SyncManager {
                         hangup: hangup_tx,
                         announced,
                         dialed_by_smaller_id,
-                        replaced,
-                        open,
+                        replaced: displaced.map(|old| old.hangup),
                     },
                 );
                 // An inbound connection can win a race against our own dialer
@@ -240,7 +235,7 @@ impl SyncManager {
                 {
                     state.dialers.remove(&key);
                 }
-                (Ok((doc, holds_open)), keepalive)
+                (Ok((doc, state.open_socket(&key))), keepalive)
             } else {
                 // A joined room is guaranteed a doc by join_room, so a miss
                 // means the app tore the doc down mid-leave. Refuse rather
@@ -249,8 +244,8 @@ impl SyncManager {
                 (Err("no document for scope"), keepalive)
             }
         };
-        // A revocation waits until this is dropped, by when the socket is gone.
-        let (doc, _open) = match verdict {
+        // Dropped after the socket, see `State::open_sockets`.
+        let (doc, _open_socket) = match verdict {
             Ok(registered) => registered,
             Err(reason) => {
                 tracing::info!(peer = %peer.device_id, scope = %peer.scope, reason, "closing socket after handshake");

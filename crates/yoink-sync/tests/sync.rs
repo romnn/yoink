@@ -1773,6 +1773,10 @@ async fn raw_unread(client: &mut RawClient) -> bool {
 
 /// Blocking a device and leaving a room both cut off an entry that is still being sent.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    windows,
+    ignore = "Windows takes an entry of any size into its send buffer at once, so none is ever cut off"
+)]
 async fn an_entry_being_sent_stops_with_the_revocation() {
     for scope in [Scope::Devices, Scope::room("attic")] {
         let a = stack_with_rooms("aaa", &["zzz"], &["attic"])
@@ -1801,26 +1805,43 @@ async fn an_entry_being_sent_stops_with_the_revocation() {
 }
 
 /// The history no longer changes once the peer it came from is blocked.
+///
+/// That also holds for a connection that was replaced, after the one that replaced it is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_entry_is_taken_in_after_the_revocation() {
-    for round in 0..20 {
+    for round in 0..6 {
         let a = trusting_stack("aaa").await.expect("test stack");
         let mut client = raw_connect(a.addr, "zzz").await.expect("connect");
         raw_handshake(&mut client, "raw", "devices")
             .await
             .expect("handshake");
         // Entries of a device that stays trusted, which the blocked one passes on.
-        // They keep the connection busy at the moment of the revocation.
+        // They are large, so the server is likely busy with one at the moment of the revocation.
         let flood = tokio::spawn(async move {
-            for seq in 1..5_000 {
-                raw_send(&mut client, entry_frame(&peer_entry("ccc", seq, "flood"))).await;
+            for seq in 1..1_000 {
+                let entry = peer_entry("ccc", seq, "x".repeat(MAX_ENTRY_BYTES / 2));
+                raw_send(&mut client, entry_frame(&entry)).await;
             }
         });
         wait_for("the first entries", || !a.doc.entries().is_empty()).await;
 
+        // The moment is harder to hit when a replacement is involved, so most rounds try that.
+        if round > 1 {
+            {
+                let mut replacement = raw_connect(a.addr, "zzz").await.expect("connect");
+                raw_introduce(&mut replacement, "raw", "devices")
+                    .await
+                    .expect("introduction");
+            }
+            // The device is blocked right after the server lets go of both connections, so
+            // `wait_for` would be too slow.
+            while !a.manager.connected(&Scope::Devices).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }
         a.manager.set_trusted(&id("zzz"), false).await;
         let newest = a.doc.latest().map(|entry| entry.seq);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
         assert_eq!(
             a.doc.latest().map(|entry| entry.seq),
