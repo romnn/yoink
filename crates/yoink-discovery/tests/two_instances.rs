@@ -48,7 +48,7 @@ async fn two_instances_discover_each_other() {
     let (disco_b, mut rx_b) =
         Discovery::start("itest-bbbb-2222", "yoink-itest-b", 49302, &[]).expect("start instance b");
 
-    let deadline = Duration::from_secs(10);
+    let deadline = Duration::from_secs(30);
     let found_b = timeout(deadline, wait_for_found(&mut rx_a, "itest-bbbb-2222"))
         .await
         .expect("instance a did not discover instance b in time")

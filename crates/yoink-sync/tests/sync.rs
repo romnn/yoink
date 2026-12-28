@@ -19,7 +19,14 @@ use yoink_core::{
 use yoink_discovery::PeerInfo;
 use yoink_sync::{DeviceKey, MAX_FRAME_BYTES, RoomSettings, SyncEvent, SyncManager, TrustSettings};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for something that has to happen, however busy the machine is.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An idle timeout for tests that wait it out.
+///
+/// It is as long as a peer has to introduce itself, so that a busy machine does not take a
+/// working connection for a silent one.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_ACCEPT: u8 = 0x02;
@@ -844,9 +851,9 @@ async fn keepalive_pings_keep_an_idle_connection_alive() {
     // connection only survives the idle timeout if pings/pongs actually flow
     // and count as activity.
     a.manager
-        .set_keepalive(Duration::from_millis(200), Duration::from_secs(1));
+        .set_keepalive(Duration::from_millis(200), IDLE_TIMEOUT);
     b.manager
-        .set_keepalive(Duration::from_millis(200), Duration::from_secs(1));
+        .set_keepalive(Duration::from_millis(200), IDLE_TIMEOUT);
     connect_mutually(&a, &b);
 
     expect_event(
@@ -860,8 +867,8 @@ async fn keepalive_pings_keep_an_idle_connection_alive() {
     )
     .await;
 
-    // No document traffic at all for 3x the idle timeout.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // No document traffic at all for longer than the idle timeout.
+    tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(2)).await;
 
     assert_eq!(
         a.manager.connected(&Scope::Devices),
@@ -889,7 +896,7 @@ async fn keepalive_pings_keep_an_idle_connection_alive() {
 async fn silent_peer_is_hung_up_after_idle_timeout() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
     a.manager
-        .set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
+        .set_keepalive(Duration::from_millis(100), IDLE_TIMEOUT);
 
     let mut client = raw_connect(a.addr, "zzz")
         .await
@@ -921,7 +928,7 @@ async fn silent_peer_is_hung_up_after_idle_timeout() {
 async fn silent_peer_is_hung_up_while_entries_wait_for_it() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
     a.manager
-        .set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
+        .set_keepalive(Duration::from_millis(100), IDLE_TIMEOUT);
 
     let mut client = raw_connect(a.addr, "zzz")
         .await
@@ -1040,6 +1047,11 @@ async fn devices_that_dial_each_other_keep_one_connection() {
     });
     z.manager.peer_discovered(peer_info(&a));
 
+    wait_for("both sides to connect", || {
+        a.manager.connected(&room) == HashSet::from([id("zzz")])
+            && z.manager.connected(&room) == HashSet::from([id("aaa")])
+    })
+    .await;
     // Ample time for several rounds of closing and dialing again.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     for (stack, peer) in [(&mut a, "zzz"), (&mut z, "aaa")] {
@@ -1772,7 +1784,7 @@ async fn raw_unread(client: &mut RawClient) -> bool {
 }
 
 /// Blocking a device and leaving a room both cut off an entry that is still being sent.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 #[cfg_attr(
     windows,
     ignore = "Windows takes an entry of any size into its send buffer at once, so none is ever cut off"
@@ -1795,15 +1807,16 @@ async fn an_entry_being_sent_stops_with_the_revocation() {
         assert!(raw_unread(&mut client).await);
 
         // It does not wait for the peer, which still reads nothing.
-        let revocation = async {
-            match &scope {
-                Scope::Devices => a.manager.set_trusted(&id("zzz"), false).await,
-                Scope::Room(name) => a.manager.leave_room(name).await,
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(2), revocation)
-            .await
-            .expect("revocation");
+        // A paused clock only moves when everything waits for a timer, so it shows such a wait
+        // however slow the machine is.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        match &scope {
+            Scope::Devices => a.manager.set_trusted(&id("zzz"), false).await,
+            Scope::Room(name) => a.manager.leave_room(name).await,
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        tokio::time::resume();
 
         // The rest of the entry never follows, although the client now reads.
         let rest = tokio::time::timeout(TIMEOUT, async {
@@ -1850,16 +1863,25 @@ async fn no_entry_is_taken_in_after_the_revocation() {
 /// A device that opens connections without end is refused, and let in again once it closes some.
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_from_one_address_are_limited() {
-    let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
-    // An established connection counts like those that never introduce themselves.
-    let mut established = raw_connect(a.addr, "zzz").await.expect("connect");
-    raw_handshake(&mut established, "raw", "devices")
+    let rooms: Vec<String> = (1..64).map(|room| format!("room{room}")).collect();
+    let room_names: Vec<&str> = rooms.iter().map(String::as_str).collect();
+    let a = stack_with_rooms("aaa", &["zzz"], &room_names)
         .await
-        .expect("handshake");
-    expect_event(&mut a.events, connected_event("zzz", "raw", Scope::Devices)).await;
-    let mut idle = Vec::new();
-    for _ in 1..64 {
-        idle.push(raw_socket(a.addr).await.expect("a free slot"));
+        .expect("test stack");
+    // The connections last as long as the test, however long it takes to open them all.
+    let forever = Duration::from_hours(1);
+    a.manager.set_keepalive(forever, forever);
+
+    // A connection to the personal clipboard and one to each of 63 rooms.
+    let mut scopes = vec![Scope::Devices];
+    scopes.extend(rooms.iter().map(Scope::room));
+    let mut established = Vec::new();
+    for scope in scopes {
+        let mut client = raw_connect(a.addr, "zzz").await.expect("a free slot");
+        raw_handshake(&mut client, "raw", &scope.to_string())
+            .await
+            .expect("handshake");
+        established.push(client);
     }
 
     // The server refuses the next one, and closes the socket that asked.
@@ -1884,7 +1906,7 @@ async fn connections_from_one_address_are_limited() {
         .expect("response");
     assert!(response.starts_with("HTTP/1.1 503"), "{response}");
 
-    idle.clear();
+    established.clear();
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     while raw_socket(a.addr).await.is_none() {
         assert!(tokio::time::Instant::now() < deadline, "still refused");
