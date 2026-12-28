@@ -188,7 +188,7 @@ tasks:
   test:clipboard:
     desc: "run the tests that take over the OS clipboard"
     cmds:
-      - cargo nextest run -P default -p yoink-clipboard --run-ignored ignored-only {{.CLI_ARGS}}
+      - cargo nextest run -P default -p yoink-clipboard --test confidential --run-ignored ignored-only {{.CLI_ARGS}}
 
   test:doc:
     desc: "run cargo workspace doctests"
