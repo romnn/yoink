@@ -39,6 +39,7 @@ homebrew_casks:
   - name: *bin
     ids: [*bin]
     description: "A zero-setup shared clipboard for your local network."
+    homepage: "https://github.com/romnn/yoink"
     custom_block: |
       os macos: "darwin", linux: "linux"
 
