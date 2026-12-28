@@ -9,7 +9,7 @@ use crate::ClipboardEvent;
 pub(crate) struct WatchState {
     /// What the OS clipboard holds as far as the watcher knows: the text it
     /// last saw there or wrote itself. Anything else in it is a new copy.
-    current: Option<String>,
+    pub(crate) current: Option<String>,
 }
 
 impl WatchState {

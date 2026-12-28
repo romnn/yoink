@@ -71,29 +71,40 @@ pub(crate) fn run(
     // A zero interval would turn `recv_timeout` into a busy loop.
     let poll_interval = poll_interval.max(Duration::from_millis(1));
 
-    let mut state = WatchState::new();
-    // Content already in the clipboard at startup was not copied while we
-    // were watching; record it silently so it is not re-shared on launch.
-    if let Ok(text) = clipboard.get_text() {
-        state.seed(text);
-    }
+    let mut state = start(&mut clipboard);
 
     // `recv_timeout` doubles as the poll timer: either a command arrives or
     // the timeout elapses and we poll the clipboard. One mechanism, no busy
     // loop and no separate timer.
     loop {
         match cmd_rx.recv_timeout(poll_interval) {
-            Ok(Command::SetText(text)) => match clipboard.set_text(text.as_str()) {
-                // Only suppress on success: a failed write leaves the
-                // clipboard unchanged, so there is no echo to swallow.
-                Ok(()) => state.seed(text),
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to write text to OS clipboard");
-                }
-            },
+            Ok(Command::SetText(text)) => write(&mut clipboard, &mut state, text),
             Err(RecvTimeoutError::Timeout) => poll(&mut clipboard, &mut state, event_tx),
             // All handles dropped; nothing can reach us anymore.
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Starts to watch the clipboard.
+///
+/// Content already there was not copied while we were watching; record it
+/// silently so it is not re-shared on launch.
+fn start(clipboard: &mut arboard::Clipboard) -> WatchState {
+    let mut state = WatchState::new();
+    if let Ok(text) = clipboard.get_text() {
+        state.seed(text);
+    }
+    state
+}
+
+fn write(clipboard: &mut arboard::Clipboard, state: &mut WatchState, text: String) {
+    match clipboard.set_text(text.as_str()) {
+        // Only suppress on success: a failed write leaves the
+        // clipboard unchanged, so there is no echo to swallow.
+        Ok(()) => state.seed(text),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to write text to OS clipboard");
         }
     }
 }
@@ -145,6 +156,135 @@ pub(crate) fn deliver(event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>, even
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+    use tokio::sync::mpsc;
+
+    cfg_select! {
+        target_os = "macos" => {
+            use arboard::SetExtApple as _;
+        }
+        windows => {
+            use arboard::SetExtWindows as _;
+        }
+        _ => {
+            use arboard::SetExtLinux as _;
+        }
+    }
+
+    /// The worker's steps against the real OS clipboard, one at a time.
+    ///
+    /// Everything happens on one thread, since Windows does not let two of one process use the
+    /// clipboard, and nothing has to be waited for.
+    struct Steps {
+        clipboard: arboard::Clipboard,
+        state: WatchState,
+        event_tx: mpsc::Sender<ClipboardEvent>,
+        event_rx: mpsc::Receiver<ClipboardEvent>,
+    }
+
+    impl Steps {
+        fn start() -> Result<Self, arboard::Error> {
+            let mut clipboard = arboard::Clipboard::new()?;
+            let state = start(&mut clipboard);
+            let (event_tx, event_rx) = mpsc::channel(1);
+            Ok(Self {
+                clipboard,
+                state,
+                event_tx,
+                event_rx,
+            })
+        }
+
+        /// Polls until the watcher has seen that the clipboard holds `text`, and returns whether
+        /// it captured that.
+        fn captures(&mut self, text: &str) -> bool {
+            assert!(
+                eventually(|| {
+                    poll(&mut self.clipboard, &mut self.state, &self.event_tx);
+                    self.state.current.as_deref() == Some(text)
+                }),
+                "the clipboard does not hold {text:?}"
+            );
+            self.event_rx.try_recv() == Ok(ClipboardEvent::Copied(text.to_owned()))
+        }
+
+        /// Whether the watcher captures `text` when another program copies it.
+        fn captures_copy(&mut self, text: &str, mark: Mark) -> bool {
+            // Whatever was there before, the text is new.
+            self.state.seed(String::new());
+            assert!(eventually(|| self.copy(text, mark).is_ok()));
+            self.captures(text)
+        }
+
+        /// Copies `text` without the watcher knowing, as another program does.
+        fn copy(&mut self, text: &str, mark: Mark) -> Result<(), arboard::Error> {
+            let copy = self.clipboard.set();
+            let copy = match mark {
+                Mark::Ordinary => copy,
+                Mark::Confidential => copy.exclude_from_history(),
+                #[cfg(windows)]
+                Mark::Unmonitored => copy.exclude_from_monitoring(),
+            };
+            copy.text(text)
+        }
+    }
+
+    /// How the other program marks what it copies.
+    #[derive(Clone, Copy)]
+    enum Mark {
+        Ordinary,
+        Confidential,
+        /// The second kind that Windows has, which counts by being there at all.
+        #[cfg(windows)]
+        Unmonitored,
+    }
+
+    /// Tries until it works, which it may not while another program uses the clipboard.
+    fn eventually(mut attempt: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !attempt() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Password managers mark what they copy as confidential, and such a copy must never be
+    /// captured.
+    /// Neither is what yoink writes itself, or it would send every entry back.
+    #[test]
+    #[ignore = "takes over the OS clipboard; run it with `task test:clipboard`"]
+    fn only_ordinary_copies_of_others_are_captured() {
+        // Lives as long as the test, since an X11 program has to serve what it copied.
+        let mut before = arboard::Clipboard::new().unwrap();
+        assert!(eventually(|| before.set_text("copied before").is_ok()));
+        let mut steps = Steps::start().unwrap();
+        assert!(!steps.captures("copied before"));
+
+        assert!(!steps.captures_copy("hunter2", Mark::Confidential));
+        #[cfg(windows)]
+        assert!(!steps.captures_copy("hunter3", Mark::Unmonitored));
+        // A copy whose markers cannot be read in time is left alone too, so this may take
+        // another try.
+        assert!(eventually(
+            || steps.captures_copy("an ordinary copy", Mark::Ordinary)
+        ));
+
+        assert!(eventually(|| {
+            write(
+                &mut steps.clipboard,
+                &mut steps.state,
+                "from another device".to_owned(),
+            );
+            steps.state.current.as_deref() == Some("from another device")
+        }));
+        assert!(!steps.captures("from another device"));
+        assert!(eventually(
+            || steps.captures_copy("a second copy", Mark::Ordinary)
+        ));
+    }
 
     /// Holds regardless of whether the host has a clipboard: with one the
     /// loop sees the closed command channel and exits; without one the

@@ -68,7 +68,6 @@ if-addrs = "0.15.0"
 mdns-sd = "0.22.1"
 mimalloc = "0.1.52"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
 open = "5.3.5"
 parking_lot = "0.12.5"
 # Only the SVG and terminal renderers; the default `image` feature pulls in a

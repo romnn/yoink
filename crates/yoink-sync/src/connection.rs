@@ -5,7 +5,10 @@
 use crate::frames::{self, Frame, Hello};
 use crate::secure::{SecureSink, SecureSocket, SecureStream};
 use crate::socket::{Incoming, PeerSocket};
-use crate::{ConnKey, ConnectionHandle, Keepalive, SyncEvent, SyncManager};
+use crate::{
+    ConnKey, ConnectionHandle, KEEPALIVE_IDLE_TIMEOUT, KEEPALIVE_PING_INTERVAL, SyncEvent,
+    SyncManager,
+};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,7 +62,6 @@ struct Registered<'a> {
     peer: &'a Peer,
     doc: &'a ClipDoc,
     generation: u64,
-    keepalive: Keepalive,
 }
 
 impl SyncManager {
@@ -173,9 +175,8 @@ impl SyncManager {
         let generation = self.next_generation();
         // Validation + registration must be atomic, and the guard must be
         // fully out of scope before the close().await paths below.
-        let (verdict, keepalive) = {
+        let verdict = {
             let mut state = self.state.lock();
-            let keepalive = state.keepalive;
             let accepted = match &peer.scope {
                 // Rooms are open spaces: membership, not device trust, gates
                 // them. The personal scope trusts the LAN by default (only
@@ -189,7 +190,7 @@ impl SyncManager {
                     Scope::Devices => "refusing blocked device",
                     Scope::Room(_) => "refusing a room we have not joined",
                 };
-                (Err(reason), keepalive)
+                Err(reason)
             } else if !dialed_by_smaller_id
                 && state
                     .connections
@@ -199,7 +200,7 @@ impl SyncManager {
                 // Both sides dialed at once, which they do while they disagree on whether this
                 // device or the peer announces a room.
                 // Each keeping the newer connection could close both.
-                (Err("already connected"), keepalive)
+                Err("already connected")
             } else if let Some(doc) = doc {
                 // Takeover: a fresh HELLO for an already-connected
                 // (device, scope) pair means the existing connection is
@@ -235,13 +236,13 @@ impl SyncManager {
                 {
                     state.dialers.remove(&key);
                 }
-                (Ok((doc, state.open_socket(&key))), keepalive)
+                Ok((doc, state.open_socket(&key)))
             } else {
                 // A joined room is guaranteed a doc by join_room, so a miss
                 // means the app tore the doc down mid-leave. Refuse rather
                 // than sync into nothing.
                 tracing::warn!(peer = %peer.device_id, scope = %peer.scope, "no document for scope; refusing");
-                (Err("no document for scope"), keepalive)
+                Err("no document for scope")
             }
         };
         // Dropped after the socket, see `State::open_sockets`.
@@ -261,7 +262,6 @@ impl SyncManager {
             peer: &peer,
             doc: &doc,
             generation,
-            keepalive,
         };
         let accepted = self.pump(&registered, socket, hangup_rx).await;
         self.finish_connection(&key, generation);
@@ -409,7 +409,7 @@ impl SyncManager {
 /// Pings and pongs carry no frame but restart that deadline.
 async fn next_frame(conn: &Registered<'_>, stream: &mut SecureStream) -> Option<Frame> {
     loop {
-        let deadline = Instant::now() + conn.keepalive.idle_timeout;
+        let deadline = Instant::now() + KEEPALIVE_IDLE_TIMEOUT;
         let Ok(incoming) = tokio::time::timeout_at(deadline, stream.recv()).await else {
             tracing::info!(peer = %conn.peer.device_id, scope = %conn.peer.scope, "connection silent past keepalive deadline; hanging up");
             return None;
@@ -453,8 +453,8 @@ async fn send_entries(conn: &Registered<'_>, sink: &mut SecureSink) {
     // Subscribed before the first read, so no entry can arrive unnoticed in between.
     let mut arrivals = conn.doc.subscribe();
     let mut ping_timer = tokio::time::interval_at(
-        Instant::now() + conn.keepalive.ping_interval,
-        conn.keepalive.ping_interval,
+        Instant::now() + KEEPALIVE_PING_INTERVAL,
+        KEEPALIVE_PING_INTERVAL,
     );
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cursor = 0;

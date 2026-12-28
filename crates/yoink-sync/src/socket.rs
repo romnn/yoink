@@ -142,3 +142,45 @@ impl PeerStream {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use axum::routing::get;
+    use tokio::sync::mpsc;
+
+    /// The two ends of a connection: the one that dialed, and the one that accepted.
+    pub(crate) async fn pair() -> Option<(PeerSocket, PeerSocket)> {
+        let (accepted_tx, mut accepted_rx) = mpsc::channel(1);
+        let accept = move |upgrade: ws::WebSocketUpgrade| async move {
+            upgrade.on_upgrade(async move |socket| {
+                let _ = accepted_tx.send(socket).await;
+            })
+        };
+        let app = axum::Router::new().route("/", get(accept));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let url = format!("ws://{}/", listener.local_addr().ok()?);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (dialed, _response) = tokio_tungstenite::connect_async(url).await.ok()?;
+        let accepted = accepted_rx.recv().await?;
+        Some((PeerSocket::outbound(dialed), PeerSocket::inbound(accepted)))
+    }
+
+    /// A ping and the answer to it both show that the other end is alive, whichever dialed.
+    #[tokio::test]
+    async fn pings_and_their_answers_are_activity_on_both_ends() {
+        let (mut dialed, mut accepted) = pair().await.unwrap();
+        for _ in 0..2 {
+            dialed.sink.send_ping().await.unwrap();
+            let ping = accepted.stream.recv().await;
+            assert!(matches!(ping, Some(Incoming::Activity)));
+            // The answer goes out while the other end keeps reading.
+            tokio::select! {
+                answer = dialed.stream.recv() => assert!(matches!(answer, Some(Incoming::Activity))),
+                _ = accepted.stream.recv() => panic!("nothing else was sent"),
+            }
+            std::mem::swap(&mut dialed, &mut accepted);
+        }
+    }
+}

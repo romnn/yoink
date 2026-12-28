@@ -55,50 +55,69 @@ pub(crate) fn run(
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let _availability = availability;
-            watch(watcher, event_tx);
+            let mut watch = Watch::new(watcher);
+            while watch.step(event_tx) {}
         });
         while let Ok(Command::SetText(text)) = cmd_rx.recv() {
-            let formats = vec![
-                MimeSource {
-                    source: Source::Bytes(text.into_bytes().into()),
-                    mime_type: MimeType::Text,
-                },
-                MimeSource {
-                    source: Source::Bytes(Box::default()),
-                    mime_type: MimeType::Specific(OWN_FORMAT.to_owned()),
-                },
-            ];
-            if let Err(err) = copy::Options::new().copy_multi(formats) {
-                tracing::warn!(error = %err, "failed to write text to the Wayland clipboard");
-            }
+            write(text);
         }
         stop.cancel();
     });
 }
 
-/// Reports each copy until the watcher is cancelled or the compositor goes away.
-fn watch(mut watcher: Watcher, event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>) {
-    let mut state = WatchState::new();
-    // The compositor starts with an event for what was copied before, which is not shared.
-    let mut copied_before = true;
-    loop {
-        let contents = match watcher.next_event() {
+fn write(text: String) {
+    let formats = vec![
+        MimeSource {
+            source: Source::Bytes(text.into_bytes().into()),
+            mime_type: MimeType::Text,
+        },
+        MimeSource {
+            source: Source::Bytes(Box::default()),
+            mime_type: MimeType::Specific(OWN_FORMAT.to_owned()),
+        },
+    ];
+    if let Err(err) = copy::Options::new().copy_multi(formats) {
+        tracing::warn!(error = %err, "failed to write text to the Wayland clipboard");
+    }
+}
+
+struct Watch {
+    watcher: Watcher,
+    state: WatchState,
+    /// The compositor starts with an event for what was copied before, which is not shared.
+    copied_before: bool,
+}
+
+impl Watch {
+    fn new(watcher: Watcher) -> Self {
+        Self {
+            watcher,
+            state: WatchState::new(),
+            copied_before: true,
+        }
+    }
+
+    /// Waits for the next change of the clipboard and reports it if it is a copy to share.
+    ///
+    /// Returns `false` once the watcher is cancelled or the compositor goes away.
+    fn step(&mut self, event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>) -> bool {
+        let contents = match self.watcher.next_event() {
             Ok(Some(selection)) => read(selection),
-            Ok(None) => return,
+            Ok(None) => return false,
             Err(err) => {
                 tracing::warn!(error = %err, "lost the Wayland clipboard; copies are no longer captured");
-                return;
+                return false;
             }
         };
-        let before = std::mem::take(&mut copied_before);
-        let Some(Contents { text, own }) = contents else {
-            continue;
-        };
-        if before || own {
-            state.seed(text);
-        } else if let Some(event) = state.observe(text) {
-            deliver(event_tx, event);
+        let before = std::mem::take(&mut self.copied_before);
+        if let Some(Contents { text, own }) = contents {
+            if before || own {
+                self.state.seed(text);
+            } else if let Some(event) = self.state.observe(text) {
+                deliver(event_tx, event);
+            }
         }
+        true
     }
 }
 
@@ -129,7 +148,7 @@ fn read(selection: Selection<'_>) -> Option<Contents> {
         .receive(format)
         .inspect_err(|err| tracing::warn!(error = %err, "failed to ask for the copied text"))
         .ok()?;
-    let bytes = read_to_end(pipe)
+    let bytes = read_to_end(pipe, READ_TIMEOUT)
         .inspect_err(|err| tracing::warn!(error = %err, "failed to read the copied text"))
         .ok()?;
     let text = String::from_utf8(bytes)
@@ -142,11 +161,11 @@ fn read(selection: Selection<'_>) -> Option<Contents> {
     })
 }
 
-/// Reads `pipe` to its end, for at most [`READ_TIMEOUT`].
+/// Reads `pipe` to its end, for at most `timeout`.
 ///
 /// The app at the other end may never close it, for example while it is suspended.
-fn read_to_end(mut pipe: impl io::Read + AsFd) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + READ_TIMEOUT;
+fn read_to_end(mut pipe: impl io::Read + AsFd, timeout: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut chunk = [0; 8192];
     loop {
@@ -170,14 +189,59 @@ fn read_to_end(mut pipe: impl io::Read + AsFd) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_to_end;
-    use std::io::{self, Write as _};
+    use super::*;
+    use std::io::Write as _;
+    use tokio::sync::mpsc;
+
+    /// The same as the test of this name in [`crate::worker`], for a compositor that lets
+    /// programs watch the clipboard.
+    ///
+    /// Each copy is one change, so the watcher takes one step for each.
+    #[test]
+    #[ignore = "takes over the OS clipboard; run it with `task test:clipboard`"]
+    fn only_ordinary_copies_of_others_are_captured() {
+        let copy = |text: &str, confidential: bool| {
+            let mut options = copy::Options::new();
+            options.sensitive(confidential);
+            options.copy(Source::Bytes(text.as_bytes().into()), MimeType::Text)
+        };
+        if copy("copied before", false).is_err() {
+            eprintln!("skipping: not a Wayland session in which programs can watch the clipboard");
+            return;
+        }
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        // A copy returns before the compositor has it, so wait until it arrives.
+        let mut first = Watch::new(watcher().unwrap());
+        while first.state.current.as_deref() != Some("copied before") {
+            assert!(first.step(&event_tx));
+        }
+        let _ = event_rx.try_recv();
+
+        let mut watch = Watch::new(watcher().unwrap());
+        let mut captured = || {
+            assert!(watch.step(&event_tx));
+            event_rx.try_recv().ok()
+        };
+        assert_eq!(captured(), None);
+
+        copy("hunter2", true).unwrap();
+        assert_eq!(captured(), None);
+        copy("an ordinary copy", false).unwrap();
+        let ordinary = ClipboardEvent::Copied("an ordinary copy".to_owned());
+        assert_eq!(captured(), Some(ordinary));
+
+        write("from another device".to_owned());
+        assert_eq!(captured(), None);
+        copy("a second copy", false).unwrap();
+        let second = ClipboardEvent::Copied("a second copy".to_owned());
+        assert_eq!(captured(), Some(second));
+    }
 
     /// An app that never hands over its text does not hold up the watcher for good.
     #[test]
     fn a_silent_app_is_given_up_on() {
         let (reader, writer) = io::pipe().unwrap();
-        let err = read_to_end(reader).unwrap_err();
+        let err = read_to_end(reader, Duration::from_millis(10)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         // Open until here, so the end of the pipe was not what ended the read.
         drop(writer);
@@ -188,6 +252,9 @@ mod tests {
         let (reader, mut writer) = io::pipe().unwrap();
         writer.write_all(b"copied").unwrap();
         drop(writer);
-        assert_eq!(read_to_end(reader).unwrap(), b"copied");
+        assert_eq!(
+            read_to_end(reader, Duration::from_mins(1)).unwrap(),
+            b"copied"
+        );
     }
 }
