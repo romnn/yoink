@@ -262,10 +262,11 @@ mod tests {
             .any(|source| source.mime_type == mark);
         assert!(marked);
         let mut watch = started();
+        let text = "an ordinary copy";
+        assert_eq!(captured(&mut watch, &[TEXT], text), Some(copied(text)));
         assert_eq!(captured(&mut watch, &[TEXT, OWN_FORMAT], own), None);
-        // The next copy of another program is captured again.
-        let second = "a second copy";
-        assert_eq!(captured(&mut watch, &[TEXT], second), Some(copied(second)));
+        // The write replaced that text, so copying it again is a new copy.
+        assert_eq!(captured(&mut watch, &[TEXT], text), Some(copied(text)));
     }
 
     /// An app that never hands over its text does not hold up the watcher for good.
