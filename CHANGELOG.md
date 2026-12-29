@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.3
+
 - **Other devices can no longer open connections without limit.** At most 64 from one address and 192
   in total are open at once.
 - **yoink builds from source for the CPU it runs on.** `target-cpu=native` failed on CPUs with
