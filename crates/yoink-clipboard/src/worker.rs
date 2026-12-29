@@ -195,9 +195,9 @@ mod tests {
             })
         }
 
-        /// Polls until the watcher has seen that the clipboard holds `text`, and returns whether
-        /// it captured that.
-        fn captures(&mut self, text: &str) -> bool {
+        /// Polls until the watcher has seen that the clipboard holds `text`, and returns what it
+        /// captured.
+        fn captured(&mut self, text: &str) -> Option<ClipboardEvent> {
             assert!(
                 eventually(|| {
                     poll(&mut self.clipboard, &mut self.state, &self.event_tx);
@@ -205,15 +205,15 @@ mod tests {
                 }),
                 "the clipboard does not hold {text:?}"
             );
-            self.event_rx.try_recv() == Ok(ClipboardEvent::Copied(text.to_owned()))
+            self.event_rx.try_recv().ok()
         }
 
-        /// Whether the watcher captures `text` when another program copies it.
-        fn captures_copy(&mut self, text: &str, mark: Mark) -> bool {
+        /// What the watcher captures when another program copies `text`.
+        fn captured_copy(&mut self, text: &str, mark: Mark) -> Option<ClipboardEvent> {
             // Whatever was there before, the text is new.
             self.state.seed(String::new());
             assert!(eventually(|| self.copy(text, mark).is_ok()));
-            self.captures(text)
+            self.captured(text)
         }
 
         /// Copies `text` without the watcher knowing, as another program does.
@@ -260,30 +260,34 @@ mod tests {
         // Lives as long as the test, since an X11 program has to serve what it copied.
         let mut before = arboard::Clipboard::new().unwrap();
         assert!(eventually(|| before.set_text("copied before").is_ok()));
+        // The watcher only knows what was there before if it could read that at the start.
         let mut steps = Steps::start().unwrap();
-        assert!(!steps.captures("copied before"));
+        assert!(eventually(|| {
+            steps = Steps::start().unwrap();
+            steps.state.current.as_deref() == Some("copied before")
+        }));
+        assert_eq!(steps.captured("copied before"), None);
 
-        assert!(!steps.captures_copy("hunter2", Mark::Confidential));
+        assert_eq!(steps.captured_copy("hunter2", Mark::Confidential), None);
         #[cfg(windows)]
-        assert!(!steps.captures_copy("hunter3", Mark::Unmonitored));
+        assert_eq!(steps.captured_copy("hunter3", Mark::Unmonitored), None);
         // A copy whose markers cannot be read in time is left alone too, so this may take
         // another try.
-        assert!(eventually(
-            || steps.captures_copy("an ordinary copy", Mark::Ordinary)
-        ));
-
+        let copied = |text: &str| Some(ClipboardEvent::Copied(text.to_owned()));
         assert!(eventually(|| {
-            write(
-                &mut steps.clipboard,
-                &mut steps.state,
-                "from another device".to_owned(),
-            );
-            steps.state.current.as_deref() == Some("from another device")
+            steps.captured_copy("an ordinary copy", Mark::Ordinary) == copied("an ordinary copy")
         }));
-        assert!(!steps.captures("from another device"));
-        assert!(eventually(
-            || steps.captures_copy("a second copy", Mark::Ordinary)
-        ));
+
+        // The write may fail too, and the clipboard itself shows when it did not.
+        let own = "from another device";
+        assert!(eventually(|| {
+            write(&mut steps.clipboard, &mut steps.state, own.to_owned());
+            before.get_text().is_ok_and(|text| text == own)
+        }));
+        assert_eq!(steps.captured(own), None);
+        assert!(eventually(|| {
+            steps.captured_copy("a second copy", Mark::Ordinary) == copied("a second copy")
+        }));
     }
 
     /// Holds regardless of whether the host has a clipboard: with one the

@@ -31,7 +31,7 @@ const TEXT_FORMATS: [&str; 5] = [
     "TEXT",
 ];
 
-/// How long the app a copy came from may take to hand over the text.
+/// See [`Watch::read_timeout`].
 const READ_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Starts watching the clipboard, or returns `None` where no compositor lets programs do that,
@@ -55,7 +55,7 @@ pub(crate) fn run(
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let _availability = availability;
-            let mut watch = Watch::new(watcher);
+            let mut watch = Watch::new(watcher, READ_TIMEOUT);
             while watch.step(event_tx) {}
         });
         while let Ok(Command::SetText(text)) = cmd_rx.recv() {
@@ -86,14 +86,17 @@ struct Watch {
     state: WatchState,
     /// The compositor starts with an event for what was copied before, which is not shared.
     copied_before: bool,
+    /// How long the app a copy came from may take to hand over the text.
+    read_timeout: Duration,
 }
 
 impl Watch {
-    fn new(watcher: Watcher) -> Self {
+    fn new(watcher: Watcher, read_timeout: Duration) -> Self {
         Self {
             watcher,
             state: WatchState::new(),
             copied_before: true,
+            read_timeout,
         }
     }
 
@@ -102,7 +105,7 @@ impl Watch {
     /// Returns `false` once the watcher is cancelled or the compositor goes away.
     fn step(&mut self, event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>) -> bool {
         let contents = match self.watcher.next_event() {
-            Ok(Some(selection)) => read(selection),
+            Ok(Some(selection)) => read(selection, self.read_timeout),
             Ok(None) => return false,
             Err(err) => {
                 tracing::warn!(error = %err, "lost the Wayland clipboard; copies are no longer captured");
@@ -129,7 +132,7 @@ struct Contents {
 }
 
 /// Reads the plain text of a selection, or returns `None` when there is none to share.
-fn read(selection: Selection<'_>) -> Option<Contents> {
+fn read(selection: Selection<'_>, timeout: Duration) -> Option<Contents> {
     let Selection::Changed {
         mime_types,
         mut offer,
@@ -148,7 +151,7 @@ fn read(selection: Selection<'_>) -> Option<Contents> {
         .receive(format)
         .inspect_err(|err| tracing::warn!(error = %err, "failed to ask for the copied text"))
         .ok()?;
-    let bytes = read_to_end(pipe, READ_TIMEOUT)
+    let bytes = read_to_end(pipe, timeout)
         .inspect_err(|err| tracing::warn!(error = %err, "failed to read the copied text"))
         .ok()?;
     let text = String::from_utf8(bytes)
@@ -205,19 +208,21 @@ mod tests {
             options.sensitive(confidential);
             options.copy(Source::Bytes(text.as_bytes().into()), MimeType::Text)
         };
-        if copy("copied before", false).is_err() {
+        // However busy the machine is, no copy is given up on.
+        let new_watch = || Some(Watch::new(watcher()?, Duration::from_hours(1)));
+        let Some(mut first) = new_watch() else {
             eprintln!("skipping: not a Wayland session in which programs can watch the clipboard");
             return;
-        }
+        };
+        copy("copied before", false).unwrap();
         let (event_tx, mut event_rx) = mpsc::channel(1);
         // A copy returns before the compositor has it, so wait until it arrives.
-        let mut first = Watch::new(watcher().unwrap());
         while first.state.current.as_deref() != Some("copied before") {
             assert!(first.step(&event_tx));
         }
         let _ = event_rx.try_recv();
 
-        let mut watch = Watch::new(watcher().unwrap());
+        let mut watch = new_watch().unwrap();
         let mut captured = || {
             assert!(watch.step(&event_tx));
             event_rx.try_recv().ok()
@@ -253,7 +258,7 @@ mod tests {
         writer.write_all(b"copied").unwrap();
         drop(writer);
         assert_eq!(
-            read_to_end(reader, Duration::from_mins(1)).unwrap(),
+            read_to_end(reader, Duration::from_hours(1)).unwrap(),
             b"copied"
         );
     }

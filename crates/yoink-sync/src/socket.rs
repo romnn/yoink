@@ -144,13 +144,13 @@ impl PeerStream {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use axum::routing::get;
     use tokio::sync::mpsc;
 
     /// The two ends of a connection: the one that dialed, and the one that accepted.
-    pub(crate) async fn pair() -> Option<(PeerSocket, PeerSocket)> {
+    async fn pair() -> Option<(PeerSocket, PeerSocket)> {
         let (accepted_tx, mut accepted_rx) = mpsc::channel(1);
         let accept = move |upgrade: ws::WebSocketUpgrade| async move {
             upgrade.on_upgrade(async move |socket| {

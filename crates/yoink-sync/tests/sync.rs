@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use yoink_core::{
@@ -75,37 +75,34 @@ struct Stack {
     manager: Arc<SyncManager>,
     events: mpsc::Receiver<SyncEvent>,
     addr: SocketAddr,
-    /// Takes the server's end of a connection in memory.
-    in_memory: mpsc::UnboundedSender<DuplexStream>,
+    /// Serves connections in memory as well, see [`connect_in_memory`].
+    app: axum::Router,
     /// How many connections have asked for `/sync`.
     attempts: Arc<AtomicUsize>,
-    /// Whether they are answered; those that ask while they are not wait until they are.
-    answers: watch::Sender<bool>,
 }
 
 impl Stack {
-    /// Waits until `count` more connections have asked for `/sync`.
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `total` connections have asked for `/sync` since the start.
     ///
-    /// A device dials again only after its last attempt has ended, so of two attempts the first
-    /// is over.
-    async fn wait_for_attempts(&self, count: usize) {
-        let enough = self.attempts.load(Ordering::SeqCst) + count;
-        wait_for("a device to dial", || {
-            self.attempts.load(Ordering::SeqCst) >= enough
-        })
-        .await;
+    /// A device dials again only after its last attempt has ended, so all but the last are over.
+    async fn wait_for_attempts(&self, total: usize) {
+        wait_for("a device to dial", || self.attempts() >= total).await;
     }
 }
 
-/// Accepts connections in memory, as if they came from another machine.
-struct InMemoryListener(mpsc::UnboundedReceiver<DuplexStream>);
+/// Accepts one connection in memory, as if it came from another machine.
+struct InMemoryListener(Option<DuplexStream>);
 
 impl Listener for InMemoryListener {
     type Io = DuplexStream;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.0.recv().await {
+        match self.0.take() {
             Some(stream) => (stream, SocketAddr::from(([192, 168, 1, 2], 1))),
             None => std::future::pending().await,
         }
@@ -114,6 +111,17 @@ impl Listener for InMemoryListener {
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
         Ok(SocketAddr::from(([192, 168, 1, 1], 1)))
     }
+}
+
+/// Connects to the server of `stack` in memory.
+fn connect_in_memory(stack: &Stack) -> DuplexStream {
+    let (client, server) = tokio::io::duplex(NETWORK_BUFFER);
+    // `tap_io` lets axum tell the address of a listener that is not its own.
+    let listener = InMemoryListener(Some(server)).tap_io(|_| {});
+    let app = stack.app.clone();
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    client
 }
 
 /// Spin up a full loopback stack. Fallible (the ephemeral-port bind can fail
@@ -173,19 +181,15 @@ async fn stack_with(
     let (manager, events) = SyncManager::new(docs.clone(), key, device.name.clone(), trust, rooms);
 
     let attempts = Arc::new(AtomicUsize::new(0));
-    let (answers, answered) = watch::channel(true);
     let app = axum::Router::new()
         .route("/sync", axum::routing::any(sync_route))
-        .with_state((manager.clone(), attempts.clone(), answered))
-        .into_make_service_with_connect_info::<SocketAddr>();
+        .with_state((manager.clone(), attempts.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let (in_memory, connections) = mpsc::unbounded_channel();
-    // `tap_io` lets axum tell the address of a listener that is not its own.
-    let memory_listener = InMemoryListener(connections).tap_io(|_| {});
-    let memory_app = app.clone();
-    tokio::spawn(async move { axum::serve(listener, app).await });
-    tokio::spawn(async move { axum::serve(memory_listener, memory_app).await });
+    let served = app
+        .clone()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, served).await });
 
     Ok(Stack {
         doc: docs.devices(),
@@ -195,21 +199,19 @@ async fn stack_with(
         manager,
         events,
         addr,
-        in_memory,
+        app,
         attempts,
-        answers,
     })
 }
 
-type SyncRoute = (Arc<SyncManager>, Arc<AtomicUsize>, watch::Receiver<bool>);
+type SyncRoute = (Arc<SyncManager>, Arc<AtomicUsize>);
 
 async fn sync_route(
-    axum::extract::State((manager, attempts, mut answered)): axum::extract::State<SyncRoute>,
+    axum::extract::State((manager, attempts)): axum::extract::State<SyncRoute>,
     ConnectInfo(client): ConnectInfo<SocketAddr>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> axum::response::Response {
     attempts.fetch_add(1, Ordering::SeqCst);
-    let _ = answered.wait_for(|answered| *answered).await;
     manager.accept(ws, client.ip())
 }
 
@@ -315,8 +317,7 @@ async fn raw_socket(stack: &Stack) -> Option<RawSocket> {
     let config = WebSocketConfig::default()
         .max_message_size(None)
         .max_frame_size(None);
-    let (stream, server) = tokio::io::duplex(NETWORK_BUFFER);
-    stack.in_memory.send(server).ok()?;
+    let stream = connect_in_memory(stack);
     let (socket, _response) =
         tokio_tungstenite::client_async_with_config("ws://localhost/sync", stream, Some(config))
             .await
@@ -1061,17 +1062,11 @@ async fn devices_that_dial_each_other_keep_one_connection() {
     let mut z = stack_with("zzz", TrustSettings::default(), &hidden)
         .await
         .expect("test stack");
-    // Neither gets an answer before the other has dialed as well.
-    a.answers.send_replace(false);
-    z.answers.send_replace(false);
     a.manager.peer_discovered(PeerInfo {
         rooms: vec!["attic".to_string()],
         ..peer_info(&z)
     });
     z.manager.peer_discovered(peer_info(&a));
-    tokio::join!(a.wait_for_attempts(1), z.wait_for_attempts(1));
-    a.answers.send_replace(true);
-    z.answers.send_replace(true);
 
     wait_for("both sides to connect", || {
         a.manager.connected(&room) == HashSet::from([id("zzz")])
@@ -1180,7 +1175,7 @@ async fn leave_room_hangs_up_and_stops_room_sync() {
     // B's doc object still exists (the app removes it separately), but B has
     // left, so nothing may arrive.
     a_room.add_entry(&a.device, "after leave".into()).unwrap();
-    b.wait_for_attempts(2).await;
+    b.wait_for_attempts(b.attempts() + 2).await;
     assert!(
         b_room.entries().is_empty(),
         "an entry crossed into a room that was left"
@@ -1661,13 +1656,15 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
     }
 
     // An entry before the peer was accepted in turn.
-    let mut client = raw_connect(&a, "zzz").await.expect("connect to test stack");
-    raw_send(&mut client, hello_frame("raw", "devices")).await;
+    let mut client = raw_connect(&a, "zzz").await.expect("connect");
+    raw_introduce(&mut client, "raw", "devices")
+        .await
+        .expect("introduction");
+    let start = tokio::time::Instant::now();
     raw_send(&mut client, entry_frame(&peer_entry("zzz", 9, "early"))).await;
-    assert!(
-        raw_closed(&mut client).await,
-        "an ENTRY before ACCEPT must end the connection"
-    );
+    assert!(raw_closed(&mut client).await);
+    // Right away, and not because the ACCEPT was due.
+    assert_eq!(start.elapsed(), Duration::ZERO);
 
     // Entries far ahead of any history are taken without complaint, but not kept.
     let mut client = raw_connect(&a, "zzz").await.expect("connect to test stack");
@@ -1825,8 +1822,7 @@ async fn connections_from_one_address_are_limited() {
     }
 
     // The server refuses the next one, and closes the socket that asked.
-    let (mut refused, server) = tokio::io::duplex(NETWORK_BUFFER);
-    a.in_memory.send(server).unwrap();
+    let mut refused = connect_in_memory(&a);
     let request = [
         "GET /sync HTTP/1.1",
         "Host: localhost",

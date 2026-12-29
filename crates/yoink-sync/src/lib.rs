@@ -661,78 +661,18 @@ impl SyncManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::connection::{ConnectionOutcome, Dialed};
-    use crate::socket;
-    use tokio::task::JoinHandle;
 
-    fn manager(key: [u8; 32], rooms: &RoomSettings) -> Arc<SyncManager> {
+    pub(crate) fn manager(rooms: &RoomSettings) -> Arc<SyncManager> {
         let (manager, _events) = SyncManager::new(
             Arc::new(DocSet::new()),
-            DeviceKey::from_bytes(key),
+            DeviceKey::from_bytes([1; 32]),
             "device".into(),
             TrustSettings::default(),
             rooms,
         );
         manager
-    }
-
-    /// Connects two devices, and returns the task of each end.
-    async fn connect(
-        dialing: &Arc<SyncManager>,
-        accepting: &Arc<SyncManager>,
-    ) -> Option<[JoinHandle<ConnectionOutcome>; 2]> {
-        let (dialed, accepted) = socket::tests::pair().await?;
-        let target = Dialed {
-            peer_id: accepting.device.id.clone(),
-            scope: Scope::Devices,
-            dialer: 0,
-        };
-        let (dialing, accepting) = (Arc::clone(dialing), Arc::clone(accepting));
-        Some([
-            tokio::spawn(async move { dialing.run_connection(dialed, Some(target)).await }),
-            tokio::spawn(async move { accepting.run_connection(accepted, None).await }),
-        ])
-    }
-
-    /// Two devices can dial each other at once, and have to agree on the connection to keep.
-    #[tokio::test]
-    async fn a_connection_dialed_by_the_smaller_id_is_not_replaced_by_the_other() {
-        let mut managers = [[1; 32], [2; 32]].map(|key| manager(key, &RoomSettings::default()));
-        managers.sort_by(|a, b| a.device.id.cmp(&b.device.id));
-        let [smaller, larger] = managers;
-        let connected = || {
-            [&smaller, &larger]
-                .iter()
-                .all(|device| !device.connected(&Scope::Devices).is_empty())
-        };
-
-        // A machine that stalls can make the devices give up on each other, so this may take
-        // more than one try.
-        let [mut dialed, mut accepted] = loop {
-            let ends = connect(&smaller, &larger).await.unwrap();
-            while !connected() && !ends.iter().any(JoinHandle::is_finished) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            if connected() {
-                break ends;
-            }
-        };
-
-        let [late_dialed, late_accepted] = connect(&larger, &smaller).await.unwrap();
-        tokio::select! {
-            late = async { tokio::join!(late_dialed, late_accepted) } => {
-                let (Ok(late_dialed), Ok(late_accepted)) = late else {
-                    panic!("a connection task panicked");
-                };
-                assert_eq!(late_dialed, ConnectionOutcome::Failed);
-                assert_eq!(late_accepted, ConnectionOutcome::Failed);
-            }
-            _ = &mut dialed => panic!("the smaller id's connection was replaced"),
-            _ = &mut accepted => panic!("the smaller id's connection was replaced"),
-        }
-        assert!(connected());
     }
 
     /// When a replacement ends early, the registry lets go of the connection before it too,
@@ -743,7 +683,7 @@ mod tests {
             joined: HashSet::from(["attic".to_string()]),
             announce: true,
         };
-        let manager = manager([1; 32], &rooms);
+        let manager = manager(&rooms);
         for scope in [Scope::Devices, Scope::room("attic")] {
             let mut revocation = std::pin::pin!(async {
                 match &scope {

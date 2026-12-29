@@ -12,7 +12,7 @@ use crate::{
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 use yoink_core::{ClipDoc, ClipEntry, Scope, TooLarge};
 
@@ -34,7 +34,7 @@ pub(crate) enum ConnectionOutcome {
 }
 
 /// Who is on the other end of a connection and what they want to sync.
-struct Peer {
+pub(crate) struct Peer {
     /// Proven by the handshake.
     device_id: String,
     /// Only a label: whatever the peer calls itself.
@@ -54,6 +54,16 @@ pub(crate) struct Dialed {
 struct Introduced {
     socket: SecureSocket,
     peer: Peer,
+}
+
+/// What the registry hands to a connection it takes in.
+pub(crate) struct Registration {
+    doc: Arc<ClipDoc>,
+    generation: u64,
+    /// Ends when the registry lets go of the connection.
+    hangup: oneshot::Receiver<Infallible>,
+    /// Held as long as the connection has its socket, see `State::open_sockets`.
+    open_socket: watch::Receiver<()>,
 }
 
 /// Identity and resources of a validated, registered connection, bundled for
@@ -161,93 +171,13 @@ impl SyncManager {
         };
         // From here on `peer.scope` is the connection's scope: it is what an
         // inbound peer asked for, and a dialed socket just verified the echo.
-
-        // The doc is fetched outside the state lock; whether the scope is
-        // still accepted is checked inside it, so a concurrent join/leave
-        // resolves to either "refused" or "registered and swept by
-        // leave_room" — never a live connection for an unjoined room.
-        let doc = self.docs.get(&peer.scope);
-        let key: ConnKey = (peer.device_id.clone(), peer.scope.clone());
-        // Both ends come to the same answer, whichever of them dialed.
-        let dialed_by_smaller_id = dialed.is_some() == (self.device.id < peer.device_id);
-        let owning_dialer = dialed.map(|dialed| dialed.dialer);
-        let (hangup_tx, hangup_rx) = oneshot::channel();
-        let generation = self.next_generation();
-        // Validation + registration must be atomic, and the guard must be
-        // fully out of scope before the close().await paths below.
-        let verdict = {
-            let mut state = self.state.lock();
-            let accepted = match &peer.scope {
-                // Rooms are open spaces: membership, not device trust, gates
-                // them. The personal scope trusts the LAN by default (only
-                // blocked devices are refused) unless `--require-pairing`.
-                Scope::Devices => state.devices_trusted(&peer.device_id),
-                Scope::Room(name) => state.joined.contains(name),
-            };
-            if !accepted {
-                let reason = match &peer.scope {
-                    Scope::Devices if state.require_pairing => "refusing unpaired device",
-                    Scope::Devices => "refusing blocked device",
-                    Scope::Room(_) => "refusing a room we have not joined",
-                };
-                Err(reason)
-            } else if !dialed_by_smaller_id
-                && state
-                    .connections
-                    .get(&key)
-                    .is_some_and(|old| old.dialed_by_smaller_id)
-            {
-                // Both sides dialed at once, which they do while they disagree on whether this
-                // device or the peer announces a room.
-                // Each keeping the newer connection could close both.
-                Err("already connected")
-            } else if let Some(doc) = doc {
-                // Takeover: a fresh HELLO for an already-connected
-                // (device, scope) pair means the existing connection is
-                // probably a zombie (the peer restarted or timed out on its
-                // side) — prefer the new socket. The old entry's `announced`
-                // state carries over so the app's view (peer is connected)
-                // stays consistent even if this connection dies before
-                // announcing itself.
-                // The new entry keeps the old socket open, and lets go of the one before it.
-                let displaced = state.connections.remove(&key);
-                let announced = displaced.as_ref().is_some_and(|old| old.announced);
-                if displaced.is_some() {
-                    tracing::info!(peer = %peer.device_id, scope = %peer.scope, "new connection takes over");
-                }
-                state.connections.insert(
-                    key.clone(),
-                    ConnectionHandle {
-                        generation,
-                        hangup: hangup_tx,
-                        announced,
-                        dialed_by_smaller_id,
-                        replaced: displaced.map(|old| old.hangup),
-                    },
-                );
-                // An inbound connection can win a race against our own dialer
-                // for the same peer and scope; that dialer is now redundant.
-                // A dialed connection must leave its own dial loop alone — it
-                // is the one driving us and handles its own retry/backoff.
-                if state
-                    .dialers
-                    .get(&key)
-                    .is_some_and(|dialer| Some(dialer.generation) != owning_dialer)
-                {
-                    state.dialers.remove(&key);
-                }
-                Ok((doc, state.open_socket(&key)))
-            } else {
-                // A joined room is guaranteed a doc by join_room, so a miss
-                // means the app tore the doc down mid-leave. Refuse rather
-                // than sync into nothing.
-                tracing::warn!(peer = %peer.device_id, scope = %peer.scope, "no document for scope; refusing");
-                Err("no document for scope")
-            }
-        };
-        // Dropped after the socket, see `State::open_sockets`.
-        let (doc, _open_socket) = match verdict {
-            Ok(registered) => registered,
+        let Registration {
+            doc,
+            generation,
+            hangup,
+            open_socket: _open_socket,
+        } = match self.register(&peer, dialed.as_ref()) {
+            Ok(registration) => registration,
             Err(reason) => {
                 tracing::info!(peer = %peer.device_id, scope = %peer.scope, reason, "closing socket after handshake");
                 close_socket(socket).await;
@@ -263,12 +193,107 @@ impl SyncManager {
             doc: &doc,
             generation,
         };
-        let accepted = self.pump(&registered, socket, hangup_rx).await;
-        self.finish_connection(&key, generation);
+        let accepted = self.pump(&registered, socket, hangup).await;
+        self.finish_connection(&(peer.device_id.clone(), peer.scope.clone()), generation);
         if accepted {
             ConnectionOutcome::Established
         } else {
             ConnectionOutcome::Failed
+        }
+    }
+
+    /// Takes in a connection to `peer`, or returns why not.
+    ///
+    /// `dialed` is `None` for an inbound connection.
+    pub(crate) fn register(
+        &self,
+        peer: &Peer,
+        dialed: Option<&Dialed>,
+    ) -> Result<Registration, &'static str> {
+        // The doc is fetched outside the state lock; whether the scope is
+        // still accepted is checked inside it, so a concurrent join/leave
+        // resolves to either "refused" or "registered and swept by
+        // leave_room" — never a live connection for an unjoined room.
+        let doc = self.docs.get(&peer.scope);
+        let key: ConnKey = (peer.device_id.clone(), peer.scope.clone());
+        // Both ends come to the same answer, whichever of them dialed.
+        let dialed_by_smaller_id = dialed.is_some() == (self.device.id < peer.device_id);
+        let owning_dialer = dialed.map(|dialed| dialed.dialer);
+        let (hangup_tx, hangup_rx) = oneshot::channel();
+        let generation = self.next_generation();
+        // Validation + registration must be atomic.
+        let mut state = self.state.lock();
+        let accepted = match &peer.scope {
+            // Rooms are open spaces: membership, not device trust, gates
+            // them. The personal scope trusts the LAN by default (only
+            // blocked devices are refused) unless `--require-pairing`.
+            Scope::Devices => state.devices_trusted(&peer.device_id),
+            Scope::Room(name) => state.joined.contains(name),
+        };
+        if !accepted {
+            let reason = match &peer.scope {
+                Scope::Devices if state.require_pairing => "refusing unpaired device",
+                Scope::Devices => "refusing blocked device",
+                Scope::Room(_) => "refusing a room we have not joined",
+            };
+            Err(reason)
+        } else if !dialed_by_smaller_id
+            && state
+                .connections
+                .get(&key)
+                .is_some_and(|old| old.dialed_by_smaller_id)
+        {
+            // Both sides dialed at once, which they do while they disagree on whether this
+            // device or the peer announces a room.
+            // Each keeping the newer connection could close both.
+            Err("already connected")
+        } else if let Some(doc) = doc {
+            // Takeover: a fresh HELLO for an already-connected
+            // (device, scope) pair means the existing connection is
+            // probably a zombie (the peer restarted or timed out on its
+            // side) — prefer the new socket. The old entry's `announced`
+            // state carries over so the app's view (peer is connected)
+            // stays consistent even if this connection dies before
+            // announcing itself.
+            // The new entry keeps the old socket open, and lets go of the one before it.
+            let displaced = state.connections.remove(&key);
+            let announced = displaced.as_ref().is_some_and(|old| old.announced);
+            if displaced.is_some() {
+                tracing::info!(peer = %peer.device_id, scope = %peer.scope, "new connection takes over");
+            }
+            state.connections.insert(
+                key.clone(),
+                ConnectionHandle {
+                    generation,
+                    hangup: hangup_tx,
+                    announced,
+                    dialed_by_smaller_id,
+                    replaced: displaced.map(|old| old.hangup),
+                },
+            );
+            // An inbound connection can win a race against our own dialer
+            // for the same peer and scope; that dialer is now redundant.
+            // A dialed connection must leave its own dial loop alone — it
+            // is the one driving us and handles its own retry/backoff.
+            if state
+                .dialers
+                .get(&key)
+                .is_some_and(|dialer| Some(dialer.generation) != owning_dialer)
+            {
+                state.dialers.remove(&key);
+            }
+            Ok(Registration {
+                doc,
+                generation,
+                hangup: hangup_rx,
+                open_socket: state.open_socket(&key),
+            })
+        } else {
+            // A joined room is guaranteed a doc by join_room, so a miss
+            // means the app tore the doc down mid-leave. Refuse rather
+            // than sync into nothing.
+            tracing::warn!(peer = %peer.device_id, scope = %peer.scope, "no document for scope; refusing");
+            Err("no document for scope")
         }
     }
 
@@ -503,6 +528,46 @@ async fn recv_hello(stream: &mut SecureStream) -> Option<Hello> {
                 };
             }
             Incoming::Activity => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::manager;
+    use crate::{RoomSettings, SyncManager};
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    /// Two devices can dial each other at once, and have to agree on the connection to keep.
+    #[test]
+    fn a_connection_dialed_by_the_larger_id_does_not_replace_the_other() {
+        // Ids are hexadecimal, so these are smaller and larger than any.
+        for peer_id in ["", "x"] {
+            let manager: Arc<SyncManager> = manager(&RoomSettings::default());
+            let peer = Peer {
+                device_id: peer_id.to_owned(),
+                device_name: "peer".to_owned(),
+                scope: Scope::Devices,
+            };
+            let dialed = Dialed {
+                peer_id: peer_id.to_owned(),
+                scope: Scope::Devices,
+                dialer: 0,
+            };
+            let (by_smaller, by_larger) = if manager.device.id.as_str() < peer_id {
+                (Some(&dialed), None)
+            } else {
+                (None, Some(&dialed))
+            };
+
+            assert!(manager.register(&peer, by_larger).is_ok());
+            let mut kept = manager.register(&peer, by_smaller).ok().unwrap();
+            let refusal = manager.register(&peer, by_larger).err();
+            assert_eq!(refusal, Some("already connected"));
+            assert_eq!(kept.hangup.try_recv(), Err(TryRecvError::Empty));
+            // The device that dialed it may have restarted, so its next one does.
+            assert!(manager.register(&peer, by_smaller).is_ok());
         }
     }
 }
