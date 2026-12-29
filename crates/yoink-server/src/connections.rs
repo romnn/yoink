@@ -305,12 +305,15 @@ mod tests {
             "\r\n",
         ]
         .join("\r\n");
-        stream.write_all(request.as_bytes()).await?;
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(stream.read_u8().await?);
-        }
-        String::from_utf8(head).map_err(io::Error::other)
+        let answer = async {
+            stream.write_all(request.as_bytes()).await?;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await?);
+            }
+            String::from_utf8(head).map_err(io::Error::other)
+        };
+        tokio::time::timeout(TIMEOUT, answer).await?
     }
 
     /// Waits until as many connections are open as `count`.
