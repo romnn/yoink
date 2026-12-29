@@ -4,7 +4,8 @@
 //! when they ask for nothing.
 
 use crate::access::is_loopback;
-use axum::serve::Listener;
+use axum::Router;
+use axum::serve::{Listener, ListenerExt as _};
 use parking_lot::Mutex;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
@@ -31,6 +32,11 @@ const MAX_TOTAL: usize = 192;
 /// How long a connection is quiet before the system checks whether the other machine is there.
 const KEEPALIVE: Duration = Duration::from_mins(1);
 
+/// How long the system waits for an answer before it checks again.
+///
+/// Set because Windows would otherwise be told not to wait at all.
+const KEEPALIVE_RETRY: Duration = Duration::from_secs(10);
+
 /// How many connections other machines have open.
 ///
 /// Clones count together.
@@ -38,12 +44,22 @@ const KEEPALIVE: Duration = Duration::from_mins(1);
 pub struct ConnectionLimits(Arc<Mutex<HashMap<IpAddr, usize>>>);
 
 impl ConnectionLimits {
-    /// Accepts connections from `listener` as far as the limits allow.
-    pub(crate) fn apply_to<L>(self, listener: L) -> LimitedListener<L> {
-        LimitedListener {
+    /// Serves `app` on `listener`, as far as the limits allow.
+    pub(crate) async fn serve<L>(self, listener: L, app: Router) -> io::Result<()>
+    where
+        L: Listener<Io = TcpStream, Addr = SocketAddr>,
+    {
+        let listener = LimitedListener {
             listener,
             limits: self,
-        }
+        };
+        // Connect info is what lets the access guard tell local browsers apart
+        // from LAN peers, so it must be wired in here and not be optional.
+        axum::serve(
+            listener.tap_io(Connection::notice_a_dead_peer),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
     }
 
     /// A slot for a connection from `address`, or `None` when that address or all of them
@@ -84,7 +100,7 @@ impl Drop for Slot {
 }
 
 /// A listener that closes connections beyond the limits right away.
-pub(crate) struct LimitedListener<L> {
+struct LimitedListener<L> {
     listener: L,
     limits: ConnectionLimits,
 }
@@ -121,7 +137,7 @@ impl<L: Listener<Io = TcpStream, Addr = SocketAddr>> Listener for LimitedListene
 }
 
 /// A connection together with its slot, which it keeps until its socket is closed.
-pub(crate) struct Connection {
+struct Connection {
     stream: TcpStream,
     _slot: Option<Slot>,
 }
@@ -130,8 +146,10 @@ impl Connection {
     /// Makes the system close the connection when the other machine is gone without a word.
     ///
     /// A phone that leaves the network would otherwise keep its slots for good.
-    pub(crate) fn notice_a_dead_peer(&mut self) {
-        let keepalive = TcpKeepalive::new().with_time(KEEPALIVE);
+    fn notice_a_dead_peer(&mut self) {
+        let keepalive = TcpKeepalive::new()
+            .with_time(KEEPALIVE)
+            .with_interval(KEEPALIVE_RETRY);
         if let Err(err) = SockRef::from(&self.stream).set_tcp_keepalive(&keepalive) {
             tracing::debug!(%err, "failed to turn on TCP keepalive");
         }
@@ -181,17 +199,15 @@ impl AsyncWrite for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::Router;
     use axum::extract::ConnectInfo;
     use axum::extract::ws::{WebSocket, WebSocketUpgrade};
     use axum::routing::get;
-    use axum::serve::ListenerExt as _;
     use std::net::Ipv4Addr;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
     /// How long to wait for something that has to happen, however busy the machine is.
-    const TIMEOUT: Duration = Duration::from_secs(30);
+    const TIMEOUT: Duration = Duration::from_mins(1);
 
     fn address(host: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 168, 1, host))
@@ -274,21 +290,11 @@ mod tests {
                 "/ws",
                 get(|upgrade: WebSocketUpgrade| async { upgrade.on_upgrade(stay_open) }),
             );
-        let listener = limits
-            .apply_to(listener)
-            .tap_io(Connection::notice_a_dead_peer);
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-        });
+        tokio::spawn(limits.serve(listener, app));
     }
 
-    /// Sends a request for `path`, and returns the head of the answer, or `None` when the server
-    /// closes the connection instead.
-    async fn request(stream: &mut TcpStream, path: &str) -> Option<String> {
+    /// Sends a request for `path`, and returns the head of the answer.
+    async fn request(stream: &mut TcpStream, path: &str) -> io::Result<String> {
         let request = [
             &format!("GET {path} HTTP/1.1"),
             "Host: localhost",
@@ -299,46 +305,57 @@ mod tests {
             "\r\n",
         ]
         .join("\r\n");
-        stream.write_all(request.as_bytes()).await.ok()?;
+        stream.write_all(request.as_bytes()).await?;
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
-            let byte = tokio::time::timeout(TIMEOUT, stream.read_u8()).await;
-            head.push(byte.ok()?.ok()?);
+            head.push(stream.read_u8().await?);
         }
-        String::from_utf8(head).ok()
+        String::from_utf8(head).map_err(io::Error::other)
     }
 
-    /// Every connection counts: one that was upgraded, and those that never say anything.
+    /// Waits until as many connections are open as `count`.
+    async fn wait_for_open(limits: &ConnectionLimits, count: usize) {
+        let start = tokio::time::Instant::now();
+        while limits.0.lock().values().sum::<usize>() != count {
+            assert!(start.elapsed() < TIMEOUT, "never {count} open");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Every connection counts: one that was upgraded, and one that never says anything.
     #[tokio::test]
     async fn connections_of_another_machine_are_limited_whatever_they_do() {
+        let limits = ConnectionLimits::default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap();
-        serve(FromAnotherMachine(listener), ConnectionLimits::default());
+        serve(FromAnotherMachine(listener), limits.clone());
+        let _held: Vec<_> = (2..MAX_PER_ADDRESS)
+            .map(|_| limits.claim(address(1)).unwrap())
+            .collect();
 
         let mut upgraded = TcpStream::connect(server).await.unwrap();
         let answer = request(&mut upgraded, "/ws").await.unwrap();
         assert!(answer.starts_with("HTTP/1.1 101"), "{answer}");
-        let mut silent = Vec::new();
-        for _ in 1..MAX_PER_ADDRESS {
-            silent.push(TcpStream::connect(server).await.unwrap());
-        }
-        let mut refused = TcpStream::connect(server).await.unwrap();
-        assert_eq!(request(&mut refused, "/").await, None);
+        let mut silent = TcpStream::connect(server).await.unwrap();
+        wait_for_open(&limits, MAX_PER_ADDRESS).await;
 
-        // The first of the silent ones still works, so it was not closed to make room.
-        let answer = request(&mut silent[0], "/").await.unwrap();
+        // The next one is closed without having asked for anything.
+        let mut refused = TcpStream::connect(server).await.unwrap();
+        let end = tokio::time::timeout(TIMEOUT, refused.read(&mut [0]))
+            .await
+            .expect("closed rather than left waiting");
+        assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
+
+        // The silent one still works, so it was not closed to make room.
+        let answer = request(&mut silent, "/").await.unwrap();
         assert!(answer.contains("client: 192.168.1.1\r\n"), "{answer}");
 
-        silent.clear();
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        loop {
-            let mut stream = TcpStream::connect(server).await.unwrap();
-            if request(&mut stream, "/").await.is_some() {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "still refused");
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let _closed = silent;
         }
+        wait_for_open(&limits, MAX_PER_ADDRESS - 1).await;
+        let mut next = TcpStream::connect(server).await.unwrap();
+        assert!(request(&mut next, "/").await.is_ok());
     }
 
     #[tokio::test]

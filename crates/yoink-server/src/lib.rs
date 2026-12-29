@@ -89,10 +89,7 @@ mod state_json;
 pub use access::{RemoteAccess, RemoteAuth, UiAccess, UiToken};
 pub use connections::ConnectionLimits;
 
-use axum::serve::ListenerExt as _;
-use connections::Connection;
 use std::collections::{BTreeSet, HashMap};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use yoink_core::{AppCommand, DeviceInfo, DocSet, ShareMode};
@@ -172,15 +169,6 @@ pub async fn serve(
     limits: ConnectionLimits,
 ) -> anyhow::Result<()> {
     let app = routes::router(ctx, access);
-    let listener = limits
-        .apply_to(listener)
-        .tap_io(Connection::notice_a_dead_peer);
-    // Connect info is what lets the access guard tell local browsers apart
-    // from LAN peers, so it must be wired in here and not be optional.
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    limits.serve(listener, app).await?;
     Ok(())
 }
