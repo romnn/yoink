@@ -8,13 +8,12 @@ use crate::state_json::build_state;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use yoink_core::{AppCommand, Scope, sanitize_room_name};
@@ -230,12 +229,8 @@ async fn send_state(
     socket.send(Message::text(state)).await
 }
 
-async fn sync(
-    State(ctx): State<ServerCtx>,
-    ConnectInfo(client): ConnectInfo<SocketAddr>,
-    ws: WebSocketUpgrade,
-) -> Response {
-    ctx.sync.accept(ws, client.ip())
+async fn sync(State(ctx): State<ServerCtx>, ws: WebSocketUpgrade) -> Response {
+    ctx.sync.accept(ws)
 }
 
 #[cfg(test)]
@@ -244,8 +239,10 @@ mod tests {
     use crate::access::{RemoteAccess, RemoteAuth, UiToken};
     use crate::{PeerView, Settings};
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use axum::http::Request;
     use std::collections::{BTreeSet, HashMap};
+    use std::net::SocketAddr;
     use tokio::sync::{broadcast, mpsc};
     use tower::ServiceExt;
     use yoink_core::{DeviceInfo, DocSet, ShareMode};

@@ -7,15 +7,14 @@
 //! paused clock that only moves while everything waits for a timer. How fast the
 //! machine is therefore makes no difference to them.
 
-use axum::extract::ConnectInfo;
-use axum::serve::{Listener, ListenerExt as _};
+use axum::serve::Listener;
 use futures_util::{FutureExt as _, SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -94,32 +93,30 @@ impl Stack {
     }
 }
 
-/// Accepts one connection in memory, as if it came from another machine.
+/// Accepts one connection in memory.
 struct InMemoryListener(Option<DuplexStream>);
 
 impl Listener for InMemoryListener {
     type Io = DuplexStream;
-    type Addr = SocketAddr;
+    type Addr = ();
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.0.take() {
-            Some(stream) => (stream, SocketAddr::from(([192, 168, 1, 2], 1))),
+            Some(stream) => (stream, ()),
             None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(SocketAddr::from(([192, 168, 1, 1], 1)))
+        Ok(())
     }
 }
 
 /// Connects to the server of `stack` in memory.
 fn connect_in_memory(stack: &Stack) -> DuplexStream {
     let (client, server) = tokio::io::duplex(NETWORK_BUFFER);
-    // `tap_io` lets axum tell the address of a listener that is not its own.
-    let listener = InMemoryListener(Some(server)).tap_io(|_| {});
+    let listener = InMemoryListener(Some(server));
     let app = stack.app.clone();
-    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await });
     client
 }
@@ -186,9 +183,7 @@ async fn stack_with(
         .with_state((manager.clone(), attempts.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let served = app
-        .clone()
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let served = app.clone();
     tokio::spawn(async move { axum::serve(listener, served).await });
 
     Ok(Stack {
@@ -208,11 +203,10 @@ type SyncRoute = (Arc<SyncManager>, Arc<AtomicUsize>);
 
 async fn sync_route(
     axum::extract::State((manager, attempts)): axum::extract::State<SyncRoute>,
-    ConnectInfo(client): ConnectInfo<SocketAddr>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> axum::response::Response {
     attempts.fetch_add(1, Ordering::SeqCst);
-    manager.accept(ws, client.ip())
+    manager.accept(ws)
 }
 
 fn peer_info(stack: &Stack) -> PeerInfo {
@@ -1805,44 +1799,4 @@ async fn nothing_passes_in_either_direction_after_the_revocation() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(texts(&doc), [text], "{scope}");
     }
-}
-
-/// A device that opens connections without end is refused, and let in again once it closes some.
-#[tokio::test(start_paused = true)]
-async fn connections_from_one_address_are_limited() {
-    let a = stack("aaa", &["zzz"]).await.expect("test stack");
-    // An established connection counts like those that never introduce themselves.
-    let mut established = raw_connect(&a, "zzz").await.expect("connect");
-    raw_handshake(&mut established, "raw", "devices")
-        .await
-        .expect("handshake");
-    let mut idle = Vec::new();
-    for _ in 1..64 {
-        idle.push(raw_socket(&a).await.expect("a free slot"));
-    }
-
-    // The server refuses the next one, and closes the socket that asked.
-    let mut refused = connect_in_memory(&a);
-    let request = [
-        "GET /sync HTTP/1.1",
-        "Host: localhost",
-        "Connection: Upgrade",
-        "Upgrade: websocket",
-        "Sec-WebSocket-Version: 13",
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-        "\r\n",
-    ]
-    .join("\r\n");
-    refused.write_all(request.as_bytes()).await.expect("send");
-    let mut response = String::new();
-    tokio::time::timeout(CLIENT_TIMEOUT, refused.read_to_string(&mut response))
-        .await
-        .expect("the server closes the socket")
-        .expect("response");
-    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-
-    // The clock moves once the server has noticed that the client is gone.
-    idle.pop();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(raw_socket(&a).await.is_some());
 }

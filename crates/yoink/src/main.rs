@@ -81,7 +81,7 @@ use tokio::sync::{broadcast, mpsc};
 use yoink_clipboard::ClipboardHandle;
 use yoink_core::{DeviceInfo, DocSet, ShareMode};
 use yoink_discovery::Discovery;
-use yoink_server::{ServerCtx, Settings, UiAccess};
+use yoink_server::{ConnectionLimits, ServerCtx, Settings, UiAccess};
 use yoink_sync::{RoomSettings, SyncManager, TrustSettings};
 
 use crate::app::{App, AppChannels};
@@ -363,18 +363,20 @@ fn spawn_web_servers(ctx: ServerCtx, access: &UiAccess, listeners: Listeners) {
         v6: v6_listener,
         port: _,
     } = listeners;
+    let limits = ConnectionLimits::default();
     if let Some(v6_listener) = v6_listener {
         let ctx = ctx.clone();
         let access = access.clone();
+        let limits = limits.clone();
         tokio::spawn(async move {
-            if let Err(err) = yoink_server::serve(v6_listener, ctx, access).await {
+            if let Err(err) = yoink_server::serve(v6_listener, ctx, access, limits).await {
                 tracing::error!(error = %err, "IPv6 web server exited");
             }
         });
     }
     let access = access.clone();
     tokio::spawn(async move {
-        if let Err(err) = yoink_server::serve(listener, ctx, access).await {
+        if let Err(err) = yoink_server::serve(listener, ctx, access, limits).await {
             tracing::error!(error = %err, "web server exited");
         }
     });

@@ -82,8 +82,8 @@ snow = { version = "0.10.3", default-features = false, features = [
   "use-curve25519",
   "use-getrandom",
 ] }
-# The version tokio already pulls in; used directly only for IPV6_V6ONLY,
-# which tokio's TcpSocket does not expose.
+# The version tokio already pulls in; used directly only for IPV6_V6ONLY and
+# TCP keepalive times, which tokio does not expose.
 socket2 = "0.6.4"
 strum = { version = "0.28.0", features = ["derive"] }
 tempfile = "3.27.0"
