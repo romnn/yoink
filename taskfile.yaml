@@ -188,10 +188,7 @@ tasks:
   test:clipboard:
     desc: "run the tests that take over the OS clipboard"
     cmds:
-      # One at a time, since they all use the same clipboard.
-      - >-
-        cargo nextest run -P default -p yoink-clipboard --run-ignored ignored-only
-        --test-threads 1 {{.CLI_ARGS}}
+      - cargo nextest run -P default -p yoink-clipboard --run-ignored ignored-only {{.CLI_ARGS}}
 
   test:doc:
     desc: "run cargo workspace doctests"

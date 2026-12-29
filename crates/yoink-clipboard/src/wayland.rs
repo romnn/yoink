@@ -12,7 +12,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wl_clipboard_rs::copy::{self, MimeSource, MimeType, Source};
 use wl_clipboard_rs::paste::Seat;
 use wl_clipboard_rs::utils::PASSWORD_MANAGER_HINT_MIME_TYPE;
-use wl_clipboard_rs::watch::{ClipboardEvent as Selection, ClipboardType, Watcher};
+use wl_clipboard_rs::watch::{ClipboardEvent as Selection, ClipboardType, Offer, Watcher};
 
 use crate::ClipboardEvent;
 use crate::state::WatchState;
@@ -31,7 +31,7 @@ const TEXT_FORMATS: [&str; 5] = [
     "TEXT",
 ];
 
-/// See [`Watch::read_timeout`].
+/// How long the app a copy came from may take to hand over the text.
 const READ_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Starts watching the clipboard, or returns `None` where no compositor lets programs do that,
@@ -55,8 +55,7 @@ pub(crate) fn run(
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let _availability = availability;
-            let mut watch = Watch::new(watcher, READ_TIMEOUT);
-            while watch.step(event_tx) {}
+            capture(watcher, event_tx);
         });
         while let Ok(Command::SetText(text)) = cmd_rx.recv() {
             write(text);
@@ -66,7 +65,14 @@ pub(crate) fn run(
 }
 
 fn write(text: String) {
-    let formats = vec![
+    if let Err(err) = copy::Options::new().copy_multi(own_copy(text)) {
+        tracing::warn!(error = %err, "failed to write text to the Wayland clipboard");
+    }
+}
+
+/// What yoink puts on the clipboard: `text`, and the format that marks it as its own.
+fn own_copy(text: String) -> Vec<MimeSource> {
+    vec![
         MimeSource {
             source: Source::Bytes(text.into_bytes().into()),
             mime_type: MimeType::Text,
@@ -75,93 +81,91 @@ fn write(text: String) {
             source: Source::Bytes(Box::default()),
             mime_type: MimeType::Specific(OWN_FORMAT.to_owned()),
         },
-    ];
-    if let Err(err) = copy::Options::new().copy_multi(formats) {
-        tracing::warn!(error = %err, "failed to write text to the Wayland clipboard");
+    ]
+}
+
+/// Reports the copies to share until the watcher is cancelled or the compositor goes away.
+fn capture(mut watcher: Watcher, event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>) {
+    let mut watch = Watch::new();
+    loop {
+        let copied = match watcher.next_event() {
+            Ok(Some(Selection::Changed {
+                mime_types,
+                mut offer,
+                ..
+            })) => watch.changed(&mime_types, |format| read(&mut offer, format)),
+            // A cleared clipboard offers nothing.
+            Ok(Some(Selection::Cleared { .. })) => watch.changed(&[], |_| None),
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(error = %err, "lost the Wayland clipboard; copies are no longer captured");
+                return;
+            }
+        };
+        if let Some(event) = copied {
+            deliver(event_tx, event);
+        }
     }
 }
 
+/// Decides which changes of the clipboard are copies to share.
+///
+/// A change comes in as the formats it is offered in and a way to read its text, so the rules are
+/// tested without a compositor.
 struct Watch {
-    watcher: Watcher,
     state: WatchState,
     /// The compositor starts with an event for what was copied before, which is not shared.
     copied_before: bool,
-    /// How long the app a copy came from may take to hand over the text.
-    read_timeout: Duration,
 }
 
 impl Watch {
-    fn new(watcher: Watcher, read_timeout: Duration) -> Self {
+    fn new() -> Self {
         Self {
-            watcher,
             state: WatchState::new(),
             copied_before: true,
-            read_timeout,
         }
     }
 
-    /// Waits for the next change of the clipboard and reports it if it is a copy to share.
+    /// Takes a change of the clipboard to what is offered in `formats`, and returns the copy to
+    /// share if it is one.
     ///
-    /// Returns `false` once the watcher is cancelled or the compositor goes away.
-    fn step(&mut self, event_tx: &tokio::sync::mpsc::Sender<ClipboardEvent>) -> bool {
-        let contents = match self.watcher.next_event() {
-            Ok(Some(selection)) => read(selection, self.read_timeout),
-            Ok(None) => return false,
-            Err(err) => {
-                tracing::warn!(error = %err, "lost the Wayland clipboard; copies are no longer captured");
-                return false;
-            }
-        };
+    /// `read` hands over the text in the format it is given, or `None` when it gets none.
+    /// It is not called for a confidential copy.
+    fn changed(
+        &mut self,
+        formats: &[String],
+        read: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<ClipboardEvent> {
         let before = std::mem::take(&mut self.copied_before);
-        if let Some(Contents { text, own }) = contents {
-            if before || own {
-                self.state.seed(text);
-            } else if let Some(event) = self.state.observe(text) {
-                deliver(event_tx, event);
-            }
+        let offers = |format: &str| formats.iter().any(|offered| offered == format);
+        if offers(PASSWORD_MANAGER_HINT_MIME_TYPE) {
+            tracing::debug!("not capturing a copy that is confidential");
+            return None;
         }
-        true
+        let format = TEXT_FORMATS.into_iter().find(|format| offers(format))?;
+        // An offer that a newer copy has replaced hands over nothing.
+        let text = read(format).filter(|text| !text.is_empty())?;
+        if before || offers(OWN_FORMAT) {
+            self.state.seed(text);
+            return None;
+        }
+        self.state.observe(text)
     }
 }
 
-/// The text on the clipboard.
-struct Contents {
-    text: String,
-    /// Whether yoink wrote it.
-    own: bool,
-}
-
-/// Reads the plain text of a selection, or returns `None` when there is none to share.
-fn read(selection: Selection<'_>, timeout: Duration) -> Option<Contents> {
-    let Selection::Changed {
-        mime_types,
-        mut offer,
-        ..
-    } = selection
-    else {
-        return None;
-    };
-    let offers = |format: &str| mime_types.iter().any(|offered| offered == format);
-    if offers(PASSWORD_MANAGER_HINT_MIME_TYPE) {
-        tracing::debug!("not capturing a copy that is confidential");
-        return None;
-    }
-    let format = TEXT_FORMATS.into_iter().find(|format| offers(format))?;
+/// Reads the text of a copy in `format`, or returns `None` when it does not arrive as UTF-8 in
+/// time.
+fn read(offer: &mut Offer<'_>, format: &str) -> Option<String> {
     let pipe = offer
         .receive(format)
         .inspect_err(|err| tracing::warn!(error = %err, "failed to ask for the copied text"))
         .ok()?;
-    let bytes = read_to_end(pipe, timeout)
+    let bytes = read_to_end(pipe, READ_TIMEOUT)
         .inspect_err(|err| tracing::warn!(error = %err, "failed to read the copied text"))
         .ok()?;
-    let text = String::from_utf8(bytes)
+    String::from_utf8(bytes)
         .inspect_err(|err| tracing::warn!(error = %err, "the copied text is not UTF-8"))
-        .ok()?;
-    // An offer that a newer copy has replaced hands over nothing.
-    (!text.is_empty()).then(|| Contents {
-        text,
-        own: offers(OWN_FORMAT),
-    })
+        .ok()
 }
 
 /// Reads `pipe` to its end, for at most `timeout`.
@@ -194,52 +198,74 @@ fn read_to_end(mut pipe: impl io::Read + AsFd, timeout: Duration) -> io::Result<
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use tokio::sync::mpsc;
 
-    /// The same as the test of this name in [`crate::worker`], for a compositor that lets
-    /// programs watch the clipboard.
-    ///
-    /// Each copy is one change, so the watcher takes one step for each.
+    const TEXT: &str = "text/plain;charset=utf-8";
+
+    /// A watch that has taken the event the compositor starts with, here for an empty clipboard.
+    fn started() -> Watch {
+        let mut watch = Watch::new();
+        assert_eq!(watch.changed(&[], |_| panic!("nothing to read")), None);
+        watch
+    }
+
+    /// What `watch` captures when `text` is copied and offered in `formats`.
+    fn captured(watch: &mut Watch, formats: &[&str], text: &str) -> Option<ClipboardEvent> {
+        let formats: Vec<String> = formats.iter().copied().map(str::to_owned).collect();
+        watch.changed(&formats, |_| Some(text.to_owned()))
+    }
+
+    fn copied(text: &str) -> ClipboardEvent {
+        ClipboardEvent::Copied(text.to_owned())
+    }
+
     #[test]
-    #[ignore = "takes over the OS clipboard; run it with `task test:clipboard`"]
-    fn only_ordinary_copies_of_others_are_captured() {
-        let copy = |text: &str, confidential: bool| {
-            let mut options = copy::Options::new();
-            options.sensitive(confidential);
-            options.copy(Source::Bytes(text.as_bytes().into()), MimeType::Text)
-        };
-        // However busy the machine is, no copy is given up on.
-        let new_watch = || Some(Watch::new(watcher()?, Duration::from_hours(1)));
-        let Some(mut first) = new_watch() else {
-            eprintln!("skipping: not a Wayland session in which programs can watch the clipboard");
-            return;
-        };
-        copy("copied before", false).unwrap();
-        let (event_tx, mut event_rx) = mpsc::channel(1);
-        // A copy returns before the compositor has it, so wait until it arrives.
-        while first.state.current.as_deref() != Some("copied before") {
-            assert!(first.step(&event_tx));
-        }
-        let _ = event_rx.try_recv();
+    fn what_was_copied_before_is_not_captured() {
+        let mut watch = Watch::new();
+        assert_eq!(captured(&mut watch, &[TEXT], "copied before"), None);
+        // Only the first event is about what was copied before.
+        let ordinary = "an ordinary copy";
+        assert_eq!(
+            captured(&mut watch, &[TEXT], ordinary),
+            Some(copied(ordinary))
+        );
+    }
 
-        let mut watch = new_watch().unwrap();
-        let mut captured = || {
-            assert!(watch.step(&event_tx));
-            event_rx.try_recv().ok()
-        };
-        assert_eq!(captured(), None);
+    #[test]
+    fn an_ordinary_copy_is_captured() {
+        let mut watch = started();
+        let ordinary = "an ordinary copy";
+        assert_eq!(
+            captured(&mut watch, &[TEXT], ordinary),
+            Some(copied(ordinary))
+        );
+    }
 
-        copy("hunter2", true).unwrap();
-        assert_eq!(captured(), None);
-        copy("an ordinary copy", false).unwrap();
-        let ordinary = ClipboardEvent::Copied("an ordinary copy".to_owned());
-        assert_eq!(captured(), Some(ordinary));
+    /// Password managers mark what they copy as confidential, and such a copy must never be
+    /// captured.
+    #[test]
+    fn a_confidential_copy_is_not_captured() {
+        let mut watch = started();
+        let formats = [TEXT, PASSWORD_MANAGER_HINT_MIME_TYPE].map(str::to_owned);
+        // Its text is not even read.
+        let captured = watch.changed(&formats, |_| panic!("read a confidential copy"));
+        assert_eq!(captured, None);
+    }
 
-        write("from another device".to_owned());
-        assert_eq!(captured(), None);
-        copy("a second copy", false).unwrap();
-        let second = ClipboardEvent::Copied("a second copy".to_owned());
-        assert_eq!(captured(), Some(second));
+    /// Capturing what yoink writes would send every entry back.
+    #[test]
+    fn what_yoink_wrote_is_not_captured() {
+        let own = "from another device";
+        // The write asks for the mark, and the watcher knows a copy with the mark as its own.
+        let mark = MimeType::Specific(OWN_FORMAT.to_owned());
+        let marked = own_copy(own.to_owned())
+            .iter()
+            .any(|source| source.mime_type == mark);
+        assert!(marked);
+        let mut watch = started();
+        assert_eq!(captured(&mut watch, &[TEXT, OWN_FORMAT], own), None);
+        // The next copy of another program is captured again.
+        let second = "a second copy";
+        assert_eq!(captured(&mut watch, &[TEXT], second), Some(copied(second)));
     }
 
     /// An app that never hands over its text does not hold up the watcher for good.
