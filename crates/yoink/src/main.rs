@@ -534,11 +534,11 @@ mod tests {
             return;
         };
 
-        let (client, accepted) = tokio::join!(
+        // Ends with the first failure, instead of waiting for a client that never comes.
+        tokio::try_join!(
             tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)),
             v6.accept(),
-        );
-        client.expect("connect over v6 loopback");
-        accepted.expect("v6 listener accepts");
+        )
+        .expect("the v6 listener accepts a client on v6 loopback");
     }
 }

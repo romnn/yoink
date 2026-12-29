@@ -1,14 +1,21 @@
 //! End-to-end tests: two full stacks (`DocSet` + `SyncManager` + a minimal axum
 //! server exposing `/sync`) on loopback ephemeral ports, discovery simulated
-//! by calling `peer_discovered` directly. A hand-rolled websocket client
-//! speaks the wire protocol directly where a misbehaving peer is needed.
+//! by calling `peer_discovered` directly.
+//!
+//! A hand-rolled websocket client speaks the wire protocol directly where a
+//! misbehaving peer is needed. It connects in memory, and its tests run with a
+//! paused clock that only moves while everything waits for a timer. How fast the
+//! machine is therefore makes no difference to them.
 
-use futures_util::{SinkExt, StreamExt};
+use axum::extract::ConnectInfo;
+use axum::serve::{Listener, ListenerExt as _};
+use futures_util::{FutureExt as _, SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -17,9 +24,21 @@ use yoink_core::{
     PROTOCOL_VERSION, Scope,
 };
 use yoink_discovery::PeerInfo;
-use yoink_sync::{DeviceKey, MAX_FRAME_BYTES, RoomSettings, SyncEvent, SyncManager, TrustSettings};
+use yoink_sync::{
+    DeviceKey, KEEPALIVE_IDLE_TIMEOUT, MAX_FRAME_BYTES, RoomSettings, SyncEvent, SyncManager,
+    TrustSettings,
+};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for something that has to happen, however busy the machine is.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the hand-rolled client waits for the server, by the paused clock.
+///
+/// Longer than a peer may take to introduce itself, and shorter than one may stay silent.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How much the in-memory connection holds of what the other end has not read yet.
+const NETWORK_BUFFER: usize = 64 * 1024;
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_ACCEPT: u8 = 0x02;
@@ -56,6 +75,53 @@ struct Stack {
     manager: Arc<SyncManager>,
     events: mpsc::Receiver<SyncEvent>,
     addr: SocketAddr,
+    /// Serves connections in memory as well, see [`connect_in_memory`].
+    app: axum::Router,
+    /// How many connections have asked for `/sync`.
+    attempts: Arc<AtomicUsize>,
+}
+
+impl Stack {
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `total` connections have asked for `/sync` since the start.
+    ///
+    /// A device dials again only after its last attempt has ended, so all but the last are over.
+    async fn wait_for_attempts(&self, total: usize) {
+        wait_for("a device to dial", || self.attempts() >= total).await;
+    }
+}
+
+/// Accepts one connection in memory, as if it came from another machine.
+struct InMemoryListener(Option<DuplexStream>);
+
+impl Listener for InMemoryListener {
+    type Io = DuplexStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.0.take() {
+            Some(stream) => (stream, SocketAddr::from(([192, 168, 1, 2], 1))),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(SocketAddr::from(([192, 168, 1, 1], 1)))
+    }
+}
+
+/// Connects to the server of `stack` in memory.
+fn connect_in_memory(stack: &Stack) -> DuplexStream {
+    let (client, server) = tokio::io::duplex(NETWORK_BUFFER);
+    // `tap_io` lets axum tell the address of a listener that is not its own.
+    let listener = InMemoryListener(Some(server)).tap_io(|_| {});
+    let app = stack.app.clone();
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    client
 }
 
 /// Spin up a full loopback stack. Fallible (the ephemeral-port bind can fail
@@ -114,15 +180,16 @@ async fn stack_with(
     };
     let (manager, events) = SyncManager::new(docs.clone(), key, device.name.clone(), trust, rooms);
 
+    let attempts = Arc::new(AtomicUsize::new(0));
     let app = axum::Router::new()
         .route("/sync", axum::routing::any(sync_route))
-        .with_state(manager.clone());
+        .with_state((manager.clone(), attempts.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    tokio::spawn(async move {
-        let app = app.into_make_service_with_connect_info::<SocketAddr>();
-        let _ = axum::serve(listener, app).await;
-    });
+    let served = app
+        .clone()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, served).await });
 
     Ok(Stack {
         doc: docs.devices(),
@@ -132,14 +199,19 @@ async fn stack_with(
         manager,
         events,
         addr,
+        app,
+        attempts,
     })
 }
 
+type SyncRoute = (Arc<SyncManager>, Arc<AtomicUsize>);
+
 async fn sync_route(
-    axum::extract::State(manager): axum::extract::State<Arc<SyncManager>>,
-    axum::extract::ConnectInfo(client): axum::extract::ConnectInfo<SocketAddr>,
+    axum::extract::State((manager, attempts)): axum::extract::State<SyncRoute>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> axum::response::Response {
+    attempts.fetch_add(1, Ordering::SeqCst);
     manager.accept(ws, client.ip())
 }
 
@@ -231,8 +303,7 @@ fn connect_mutually(a: &Stack, b: &Stack) {
     b.manager.peer_discovered(peer_info(a));
 }
 
-type RawSocket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type RawSocket = tokio_tungstenite::WebSocketStream<DuplexStream>;
 
 /// A client that speaks the wire protocol by hand, past the handshake.
 struct RawClient {
@@ -242,13 +313,13 @@ struct RawClient {
 
 /// Connect to a stack's `/sync` endpoint as a bare websocket client that takes messages of
 /// any size. `None` if the dial fails, so the calling test fails in test context.
-async fn raw_socket(addr: SocketAddr) -> Option<RawSocket> {
+async fn raw_socket(stack: &Stack) -> Option<RawSocket> {
     let config = WebSocketConfig::default()
         .max_message_size(None)
         .max_frame_size(None);
-    let url = format!("ws://{addr}/sync");
+    let stream = connect_in_memory(stack);
     let (socket, _response) =
-        tokio_tungstenite::connect_async_with_config(url, Some(config), false)
+        tokio_tungstenite::client_async_with_config("ws://localhost/sync", stream, Some(config))
             .await
             .ok()?;
     Some(socket)
@@ -256,13 +327,13 @@ async fn raw_socket(addr: SocketAddr) -> Option<RawSocket> {
 
 /// Connect as the device the tests call `name` and prove it with its key. `None` if the
 /// handshake fails.
-async fn raw_connect(addr: SocketAddr, name: &str) -> Option<RawClient> {
-    raw_connect_as_version(addr, name, PROTOCOL_VERSION).await
+async fn raw_connect(stack: &Stack, name: &str) -> Option<RawClient> {
+    raw_connect_as_version(stack, name, PROTOCOL_VERSION).await
 }
 
 /// [`raw_connect`] with a handshake that is about `version`, whatever the messages say.
-async fn raw_connect_as_version(addr: SocketAddr, name: &str, version: u8) -> Option<RawClient> {
-    let mut socket = raw_socket(addr).await?;
+async fn raw_connect_as_version(stack: &Stack, name: &str, version: u8) -> Option<RawClient> {
+    let mut socket = raw_socket(stack).await?;
     let prologue = [b"yoink".as_slice(), &[version]].concat();
     let mut noise = snow::Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().ok()?)
         .prologue(&prologue)
@@ -321,13 +392,13 @@ async fn raw_send(client: &mut RawClient, frame: Vec<u8>) {
     let _ = client.socket.send(WsMessage::Binary(sealed.into())).await;
 }
 
-/// Next binary message, skipping control traffic; `None` once the server closed
-/// or nothing arrives within [`TIMEOUT`] (the calling test then fails in test
-/// context rather than this helper panicking).
+/// Next binary message, skipping control traffic; `None` once the server closed.
+/// It has to do one or the other within [`CLIENT_TIMEOUT`].
 async fn socket_recv(socket: &mut RawSocket) -> Option<Vec<u8>> {
     loop {
-        let message = tokio::time::timeout(TIMEOUT, socket.next()).await.ok()??;
-        match message {
+        let message = tokio::time::timeout(CLIENT_TIMEOUT, socket.next()).await;
+        assert!(message.is_ok(), "the server neither sends nor closes");
+        match message.ok()?? {
             Ok(WsMessage::Binary(payload)) => return Some(payload.to_vec()),
             Ok(WsMessage::Close(_)) | Err(_) => return None,
             Ok(_) => {}
@@ -405,7 +476,7 @@ async fn raw_recv_entry(client: &mut RawClient) -> Option<ClipEntry> {
     serde_json::from_slice(payload).ok()
 }
 
-/// Whether the server closes the connection within [`TIMEOUT`], whatever it sends first.
+/// Whether the server closes the connection within [`CLIENT_TIMEOUT`], whatever it sends first.
 async fn raw_closed(client: &mut RawClient) -> bool {
     let closed = async {
         while let Some(Ok(message)) = client.socket.next().await {
@@ -414,7 +485,7 @@ async fn raw_closed(client: &mut RawClient) -> bool {
             }
         }
     };
-    tokio::time::timeout(TIMEOUT, closed).await.is_ok()
+    tokio::time::timeout(CLIENT_TIMEOUT, closed).await.is_ok()
 }
 
 /// `entry` with its text grown until the entry is as large as one may be.
@@ -496,8 +567,7 @@ async fn one_sided_allow_is_refused() {
 
     a.doc.add_entry(&a.device, "secret".into()).unwrap();
 
-    // Give A's dialer ample time for several (refused) attempts.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    b.wait_for_attempts(2).await;
 
     assert!(b.manager.connected(&Scope::Devices).is_empty());
     assert!(
@@ -519,13 +589,13 @@ async fn one_sided_allow_is_refused() {
 }
 
 /// mDNS shows a paired device's id to the whole network, so claiming it must not be enough.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn claiming_the_id_of_a_paired_device_is_refused() {
     let mut a = stack("aaa", &["bbb"]).await.expect("test stack");
     a.doc.add_entry(&a.device, "secret".into()).unwrap();
 
     // The impostor has a key of its own, and names the paired device in its HELLO.
-    let mut impostor = raw_connect(a.addr, "zzz").await.expect("handshake");
+    let mut impostor = raw_connect(&a, "zzz").await.expect("handshake");
     let hello = serde_json::json!({
         "device_id": id("bbb"),
         "device_name": "device-bbb",
@@ -562,18 +632,17 @@ async fn a_dial_is_for_the_announced_device_alone() {
             device_id: id("bbb"),
             ..peer_info(&impostor)
         });
-        // Ample time for several attempts.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        impostor.wait_for_attempts(2).await;
 
         assert!(a.manager.connected(&Scope::Devices).is_empty());
         assert_eq!(texts(&impostor.doc), [] as [&str; 0]);
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn entries_cross_the_network_encrypted() {
     let a = stack("aaa", &["zzz"]).await.expect("test stack");
-    let mut client = raw_connect(a.addr, "zzz").await.expect("handshake");
+    let mut client = raw_connect(&a, "zzz").await.expect("handshake");
     raw_handshake(&mut client, "raw", "devices")
         .await
         .expect("HELLO exchange");
@@ -632,7 +701,7 @@ async fn default_trust_model_block_refuses_then_unblock_reconnects() {
     connect_mutually(&a, &b);
 
     a.doc.add_entry(&a.device, "blocked secret".into()).unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    b.wait_for_attempts(2).await;
 
     assert!(!b.manager.is_trusted(&id("aaa")));
     assert_eq!(b.manager.blocked(), HashSet::from([id("aaa")]));
@@ -768,14 +837,12 @@ async fn dialer_reconnects_after_peer_returns() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn duplicate_hello_takes_over_and_sync_still_works() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
 
     // First connection for "zzz" completes handshake + initial sync.
-    let mut client1 = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client1 = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_handshake(&mut client1, "raw-1", "devices")
         .await
         .expect("handshake");
@@ -787,9 +854,7 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
 
     // Second connection for the same device id must take over: the old
     // socket is hung up and the new one syncs.
-    let mut client2 = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client2 = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_handshake(&mut client2, "raw-2", "devices")
         .await
         .expect("handshake");
@@ -836,64 +901,41 @@ async fn duplicate_hello_takes_over_and_sync_still_works() {
     assert_eq!(entry.text, "to client");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// A peer that has nothing to say stays connected as long as it answers pings.
+#[tokio::test(start_paused = true)]
 async fn keepalive_pings_keep_an_idle_connection_alive() {
-    let mut a = stack("aaa", &["bbb"]).await.expect("test stack");
-    let mut b = stack("bbb", &["aaa"]).await.expect("test stack");
-    // Aggressive intervals so several ping rounds fit into a short test; the
-    // connection only survives the idle timeout if pings/pongs actually flow
-    // and count as activity.
-    a.manager
-        .set_keepalive(Duration::from_millis(200), Duration::from_secs(1));
-    b.manager
-        .set_keepalive(Duration::from_millis(200), Duration::from_secs(1));
-    connect_mutually(&a, &b);
-
+    let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
+    let mut client = raw_connect(&a, "zzz").await.expect("connect");
+    raw_handshake(&mut client, "raw-idle", "devices")
+        .await
+        .expect("handshake");
     expect_event(
         &mut a.events,
-        connected_event("bbb", "device-bbb", Scope::Devices),
-    )
-    .await;
-    expect_event(
-        &mut b.events,
-        connected_event("aaa", "device-aaa", Scope::Devices),
+        connected_event("zzz", "raw-idle", Scope::Devices),
     )
     .await;
 
-    // No document traffic at all for 3x the idle timeout.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    assert_eq!(
-        a.manager.connected(&Scope::Devices),
-        HashSet::from([id("bbb")])
-    );
-    assert_eq!(
-        b.manager.connected(&Scope::Devices),
-        HashSet::from([id("aaa")])
-    );
-    if let Ok(event) = a.events.try_recv() {
-        panic!("idle but healthy connection must not flap: {event:?}");
-    }
-    if let Ok(event) = b.events.try_recv() {
-        panic!("idle but healthy connection must not flap: {event:?}");
-    }
+    // The client answers pings while it reads.
+    let read = async {
+        while let Some(Ok(message)) = client.socket.next().await {
+            assert!(!message.is_binary(), "there is no entry to send");
+        }
+    };
+    let ended = tokio::time::timeout(3 * KEEPALIVE_IDLE_TIMEOUT, read).await;
+    assert!(ended.is_err(), "the connection has to outlive the silence");
+    assert!(a.events.try_recv().is_err());
 
     a.doc.add_entry(&a.device, "still alive".into()).unwrap();
-    wait_for("entry to reach b after idle period", || {
-        b.doc.entries().iter().any(|e| e.text == "still alive")
-    })
-    .await;
+    let entry = raw_recv_entry(&mut client).await.expect("ENTRY frame");
+    assert_eq!(entry.text, "still alive");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// A client's websocket layer only answers pings while it is polled, so one that does nothing is
+/// a black hole that the server has to hang up on.
+#[tokio::test(start_paused = true)]
 async fn silent_peer_is_hung_up_after_idle_timeout() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
-    a.manager
-        .set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
-
-    let mut client = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client = raw_connect(&a, "zzz").await.expect("connect");
     raw_handshake(&mut client, "raw-silent", "devices")
         .await
         .expect("handshake");
@@ -903,29 +945,18 @@ async fn silent_peer_is_hung_up_after_idle_timeout() {
     )
     .await;
 
-    // Stop reading and writing entirely while keeping the TCP connection
-    // open: the client's websocket layer only answers pings when it is
-    // polled, so the server sees a black hole and must hang up on its own.
     expect_event(&mut a.events, disconnected_event("zzz", Scope::Devices)).await;
-    wait_for("server to drop the zombie connection", || {
-        a.manager.connected(&Scope::Devices).is_empty()
-    })
-    .await;
-    // The client socket stays open until the test returns; dropping it
-    // earlier would let the server see a clean close instead of silence.
+    assert!(a.manager.connected(&Scope::Devices).is_empty());
+    // The client stays until here, so the server did not see it leave.
+    client.socket.close(None).await.ok();
 }
 
 /// A peer that went to sleep takes nothing in, and the entries waiting for it do not keep it
 /// connected past the idle deadline.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn silent_peer_is_hung_up_while_entries_wait_for_it() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
-    a.manager
-        .set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
-
-    let mut client = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client = raw_connect(&a, "zzz").await.expect("connect");
     raw_handshake(&mut client, "raw-asleep", "devices")
         .await
         .expect("handshake");
@@ -935,14 +966,11 @@ async fn silent_peer_is_hung_up_while_entries_wait_for_it() {
     )
     .await;
 
-    // The client reads none of these 16 MiB, more than the network buffers hold.
-    // The pauses let each entry be sent before newer ones push it out of the history.
-    for _ in 0..16 {
-        let text = "x".repeat(ClipEntry::max_text_bytes(&a.device));
-        a.doc.add_entry(&a.device, text).unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // More than the connection holds, so the server is stuck sending it.
+    let text = "x".repeat(ClipEntry::max_text_bytes(&a.device));
+    a.doc.add_entry(&a.device, text).unwrap();
     expect_event(&mut a.events, disconnected_event("zzz", Scope::Devices)).await;
+    client.socket.close(None).await.ok();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1040,6 +1068,11 @@ async fn devices_that_dial_each_other_keep_one_connection() {
     });
     z.manager.peer_discovered(peer_info(&a));
 
+    wait_for("both sides to connect", || {
+        a.manager.connected(&room) == HashSet::from([id("zzz")])
+            && z.manager.connected(&room) == HashSet::from([id("aaa")])
+    })
+    .await;
     // Ample time for several rounds of closing and dialing again.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     for (stack, peer) in [(&mut a, "zzz"), (&mut z, "aaa")] {
@@ -1078,14 +1111,12 @@ async fn a_room_pushed_out_of_the_announcement_still_connects() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn unjoined_room_hello_is_refused_even_for_allowed_device() {
     // "zzz" is on the devices allowlist, which must NOT grant room access.
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
 
-    let mut client = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_send(&mut client, hello_frame("raw-room", "room:attic")).await;
     // The server sends its HELLO before validating ours, then closes without
     // accepting.
@@ -1144,7 +1175,7 @@ async fn leave_room_hangs_up_and_stops_room_sync() {
     // B's doc object still exists (the app removes it separately), but B has
     // left, so nothing may arrive.
     a_room.add_entry(&a.device, "after leave".into()).unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    b.wait_for_attempts(b.attempts() + 2).await;
     assert!(
         b_room.entries().is_empty(),
         "an entry crossed into a room that was left"
@@ -1219,16 +1250,16 @@ async fn devices_and_room_connections_coexist_without_cross_bleed() {
 
 /// The peer may still count on the old connection until it accepts the new one, so the old one
 /// has to keep working up to then.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_replaced_connection_works_until_the_peer_accepts_the_new_one() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
-    let mut old = raw_connect(a.addr, "zzz").await.expect("connect");
+    let mut old = raw_connect(&a, "zzz").await.expect("connect");
     raw_handshake(&mut old, "old", "devices")
         .await
         .expect("handshake");
     // The server has the ACCEPT of the old connection before the new one replaces it.
     expect_event(&mut a.events, connected_event("zzz", "old", Scope::Devices)).await;
-    let mut new = raw_connect(a.addr, "zzz").await.expect("connect");
+    let mut new = raw_connect(&a, "zzz").await.expect("connect");
     raw_introduce(&mut new, "new", "devices")
         .await
         .expect("introduction");
@@ -1245,14 +1276,14 @@ async fn a_replaced_connection_works_until_the_peer_accepts_the_new_one() {
 /// A connection can be replaced before the peer's ACCEPT on it arrives.
 ///
 /// The peer counts on it all the same, so it works like one that was replaced later.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_connection_replaced_before_it_was_accepted_works_too() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
-    let mut old = raw_connect(a.addr, "zzz").await.expect("connect");
+    let mut old = raw_connect(&a, "zzz").await.expect("connect");
     raw_introduce(&mut old, "old", "devices")
         .await
         .expect("introduction");
-    let mut new = raw_connect(a.addr, "zzz").await.expect("connect");
+    let mut new = raw_connect(&a, "zzz").await.expect("connect");
     raw_introduce(&mut new, "new", "devices")
         .await
         .expect("introduction");
@@ -1275,16 +1306,16 @@ async fn a_connection_replaced_before_it_was_accepted_works_too() {
 }
 
 /// Until the peer accepts the new connection there are two, and both end with the trust.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn unpairing_hangs_up_a_replaced_connection_too() {
     let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
-    let mut old = raw_connect(a.addr, "zzz").await.expect("connect");
+    let mut old = raw_connect(&a, "zzz").await.expect("connect");
     raw_handshake(&mut old, "old", "devices")
         .await
         .expect("handshake");
     // The server has the ACCEPT of the old connection before the new one replaces it.
     expect_event(&mut a.events, connected_event("zzz", "old", Scope::Devices)).await;
-    let mut new = raw_connect(a.addr, "zzz").await.expect("connect");
+    let mut new = raw_connect(&a, "zzz").await.expect("connect");
     raw_introduce(&mut new, "new", "devices")
         .await
         .expect("introduction");
@@ -1295,13 +1326,13 @@ async fn unpairing_hangs_up_a_replaced_connection_too() {
 }
 
 /// A peer that keeps opening connections without accepting the newest cannot pile them up.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn only_the_latest_replaced_connection_stays_open() {
     let a = stack("aaa", &["zzz"]).await.expect("test stack");
     a.doc.add_entry(&a.device, "history".into()).unwrap();
     let mut clients = Vec::new();
     for name in ["first", "second", "third"] {
-        let mut client = raw_connect(a.addr, "zzz").await.expect("connect");
+        let mut client = raw_connect(&a, "zzz").await.expect("connect");
         raw_introduce(&mut client, name, "devices")
             .await
             .expect("introduction");
@@ -1326,7 +1357,7 @@ async fn only_the_latest_replaced_connection_stays_open() {
     assert!(raw_closed(second).await);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn takeover_is_keyed_per_device_and_scope() {
     let mut a = stack_with_rooms("aaa", &["zzz"], &["attic"])
         .await
@@ -1335,9 +1366,7 @@ async fn takeover_is_keyed_per_device_and_scope() {
     let a_room = a.docs.get(&room).unwrap();
 
     // Devices-scope connection for "zzz".
-    let mut devices_client = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut devices_client = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_handshake(&mut devices_client, "raw-devices", "devices")
         .await
         .expect("handshake");
@@ -1349,9 +1378,7 @@ async fn takeover_is_keyed_per_device_and_scope() {
 
     // A room-scope connection for the same device id must coexist with the
     // devices one, not displace it.
-    let mut room_client1 = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut room_client1 = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_handshake(&mut room_client1, "raw-room-1", "room:attic")
         .await
         .expect("handshake");
@@ -1368,9 +1395,7 @@ async fn takeover_is_keyed_per_device_and_scope() {
 
     // A second room connection for the same device takes over the room
     // connection only.
-    let mut room_client2 = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut room_client2 = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_handshake(&mut room_client2, "raw-room-2", "room:attic")
         .await
         .expect("handshake");
@@ -1539,12 +1564,10 @@ async fn line_of_devices_converges_through_the_middle() {
 }
 
 /// However much a peer sends, the history it leaves behind stays within its bounds.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn peer_cannot_grow_the_history_past_its_bounds() {
     let a = trusting_stack("aaa").await.expect("test stack");
-    let mut client = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_handshake(&mut client, "raw", "devices")
         .await
         .expect("handshake");
@@ -1609,28 +1632,19 @@ fn bad_frames() -> Vec<(&'static str, Vec<u8>)> {
 
 /// Frames no device sends end the connection they came on and change nothing: the history
 /// stays as it was, and a connection to another device keeps working.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn bad_frames_end_only_the_connection_that_sent_them() {
     let mut a = trusting_stack("aaa").await.expect("test stack");
-    let mut b = trusting_stack("bbb").await.expect("test stack");
-    connect_mutually(&a, &b);
-    expect_event(
-        &mut a.events,
-        connected_event("bbb", "device-bbb", Scope::Devices),
-    )
-    .await;
-    expect_event(
-        &mut b.events,
-        connected_event("aaa", "device-aaa", Scope::Devices),
-    )
-    .await;
+    let mut other = raw_connect(&a, "bbb").await.expect("connect");
+    raw_handshake(&mut other, "other", "devices")
+        .await
+        .expect("handshake");
     a.doc.add_entry(&a.device, "kept".into()).unwrap();
-    wait_for("the first copy to reach b", || has(&b.doc, "kept")).await;
+    let entry = raw_recv_entry(&mut other).await.expect("ENTRY frame");
+    assert_eq!(entry.text, "kept");
 
     for (what, frame) in bad_frames() {
-        let mut client = raw_connect(a.addr, "zzz")
-            .await
-            .expect("connect to test stack");
+        let mut client = raw_connect(&a, "zzz").await.expect("connect to test stack");
         raw_handshake(&mut client, "raw", "devices")
             .await
             .expect("handshake");
@@ -1642,20 +1656,18 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
     }
 
     // An entry before the peer was accepted in turn.
-    let mut client = raw_connect(a.addr, "zzz")
+    let mut client = raw_connect(&a, "zzz").await.expect("connect");
+    raw_introduce(&mut client, "raw", "devices")
         .await
-        .expect("connect to test stack");
-    raw_send(&mut client, hello_frame("raw", "devices")).await;
+        .expect("introduction");
+    let start = tokio::time::Instant::now();
     raw_send(&mut client, entry_frame(&peer_entry("zzz", 9, "early"))).await;
-    assert!(
-        raw_closed(&mut client).await,
-        "an ENTRY before ACCEPT must end the connection"
-    );
+    assert!(raw_closed(&mut client).await);
+    // Right away, and not because the ACCEPT was due.
+    assert_eq!(start.elapsed(), Duration::ZERO);
 
     // Entries far ahead of any history are taken without complaint, but not kept.
-    let mut client = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_handshake(&mut client, "raw", "devices")
         .await
         .expect("handshake");
@@ -1670,38 +1682,35 @@ async fn bad_frames_end_only_the_connection_that_sent_them() {
     .await;
 
     assert_eq!(texts(&a.doc), ["kept", "from zzz"]);
-    // What b adds comes after the entries it has.
-    wait_for("the entry of the peer to reach b", || {
-        has(&b.doc, "from zzz")
-    })
-    .await;
-    b.doc.add_entry(&b.device, "from b".into()).unwrap();
-    wait_for("a copy of b to reach a", || has(&a.doc, "from b")).await;
+
+    // The other connection gets that entry next, and still works in both directions.
+    let entry = raw_recv_entry(&mut other).await.expect("ENTRY frame");
+    assert_eq!(entry.text, "from zzz");
+    raw_send(&mut other, entry_frame(&peer_entry("bbb", 3, "from b"))).await;
+    wait_for("the entry of the other device", || has(&a.doc, "from b")).await;
     a.doc.add_entry(&a.device, "from a".into()).unwrap();
-    wait_for("a copy of a to reach b", || has(&b.doc, "from a")).await;
-    assert_eq!(texts(&b.doc), ["kept", "from zzz", "from b", "from a"]);
-    assert_eq!(a.doc.entries(), b.doc.entries());
+    let entry = raw_recv_entry(&mut other).await.expect("ENTRY frame");
+    assert_eq!(entry.text, "from a");
+    assert_eq!(texts(&a.doc), ["kept", "from zzz", "from b", "from a"]);
     while let Ok(event) = a.events.try_recv() {
         assert_ne!(
             event,
             disconnected_event("bbb", Scope::Devices),
-            "the connection to b must survive"
+            "the other connection must survive"
         );
     }
 }
 
 /// A copy is handed to a connected peer as one frame of its own size, however large the
 /// history is.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn small_copy_is_handed_over_alone() {
     let a = trusting_stack("aaa").await.expect("test stack");
     for i in 0..8 {
         let text = format!("{i}:{}", "x".repeat(900 * 1024));
         a.doc.add_entry(&a.device, text).unwrap();
     }
-    let mut client = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_handshake(&mut client, "raw", "devices")
         .await
         .expect("handshake");
@@ -1723,14 +1732,14 @@ async fn small_copy_is_handed_over_alone() {
 
 /// A device that speaks another protocol version is refused before it learns anything but
 /// that this one is there. Up to version 3, a connection started with a HELLO in the clear.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn other_protocol_versions_are_refused() {
     let mut a = trusting_stack("aaa").await.expect("test stack");
     a.doc.add_entry(&a.device, "not for them".into()).unwrap();
 
     let next = [&[PROTOCOL_VERSION + 1][..], &[0; 32]].concat();
     for first_message in [hello_frame("old", "devices"), next] {
-        let mut socket = raw_socket(a.addr).await.expect("connect to test stack");
+        let mut socket = raw_socket(&a).await.expect("connect to test stack");
         socket
             .send(WsMessage::Binary(first_message.into()))
             .await
@@ -1738,7 +1747,7 @@ async fn other_protocol_versions_are_refused() {
         assert_eq!(socket_recv(&mut socket).await, None);
     }
     // Somebody on the way made the messages of another version look like this one's.
-    let client = raw_connect_as_version(a.addr, "zzz", PROTOCOL_VERSION + 1).await;
+    let client = raw_connect_as_version(&a, "zzz", PROTOCOL_VERSION + 1).await;
     assert!(client.is_none());
     if let Ok(event) = a.events.try_recv() {
         panic!("no events may be emitted for a refused version: {event:?}");
@@ -1747,12 +1756,10 @@ async fn other_protocol_versions_are_refused() {
 
 /// A peer that sends its HELLO and then neither accepts nor hangs up is not kept waiting
 /// for: the connection is closed, and the peer never counts as connected.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn peer_that_never_accepts_is_hung_up() {
     let mut a = trusting_stack("aaa").await.expect("test stack");
-    let mut client = raw_connect(a.addr, "zzz")
-        .await
-        .expect("connect to test stack");
+    let mut client = raw_connect(&a, "zzz").await.expect("connect to test stack");
     raw_send(&mut client, hello_frame("raw", "devices")).await;
 
     assert!(raw_closed(&mut client).await);
@@ -1762,110 +1769,60 @@ async fn peer_that_never_accepts_is_hung_up() {
     }
 }
 
-/// Waits until the server has written something that `client` has not read yet.
-async fn raw_unread(client: &mut RawClient) -> bool {
-    let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = client.socket.get_ref() else {
-        return false;
-    };
-    let unread = tokio::time::timeout(TIMEOUT, tcp.peek(&mut [0])).await;
-    matches!(unread, Ok(Ok(1)))
-}
-
-/// Blocking a device and leaving a room both cut off an entry that is still being sent.
-#[tokio::test(flavor = "multi_thread")]
-#[cfg_attr(
-    windows,
-    ignore = "Windows takes an entry of any size into its send buffer at once, so none is ever cut off"
-)]
-async fn an_entry_being_sent_stops_with_the_revocation() {
+/// Blocking a device and leaving a room both end the connection there and then, whatever it is
+/// doing.
+#[tokio::test(start_paused = true)]
+async fn nothing_passes_in_either_direction_after_the_revocation() {
     for scope in [Scope::Devices, Scope::room("attic")] {
-        let a = stack_with_rooms("aaa", &["zzz"], &["attic"])
+        let a = stack_with_trust("aaa", TrustSettings::default(), &["attic"])
             .await
             .expect("test stack");
-        let mut client = raw_connect(a.addr, "zzz").await.expect("connect");
+        let mut client = raw_connect(&a, "zzz").await.expect("connect");
         raw_handshake(&mut client, "raw", &scope.to_string())
             .await
             .expect("handshake");
 
-        // JSON spends six bytes on each of these characters, so the frame is larger than what
-        // the network buffers take while the client reads nothing.
-        let text = "\u{1}".repeat(ClipEntry::max_text_bytes(&a.device));
+        // The client does not read, so the server is stuck in the middle of this entry once
+        // nothing else happens and the clock moves.
+        let text = "x".repeat(ClipEntry::max_text_bytes(&a.device));
         let doc = a.docs.get(&scope).unwrap();
-        doc.add_entry(&a.device, text).unwrap();
-        assert!(raw_unread(&mut client).await);
+        doc.add_entry(&a.device, text.clone()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // An entry of a device that stays trusted, which the server has not looked at yet.
+        raw_send(&mut client, entry_frame(&peer_entry("ccc", 9, "late"))).await;
 
-        // It does not wait for the peer, which still reads nothing.
-        let revocation = async {
-            match &scope {
-                Scope::Devices => a.manager.set_trusted(&id("zzz"), false).await,
-                Scope::Room(name) => a.manager.leave_room(name).await,
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(2), revocation)
-            .await
-            .expect("revocation");
+        let start = tokio::time::Instant::now();
+        match &scope {
+            Scope::Devices => a.manager.set_trusted(&id("zzz"), false).await,
+            Scope::Room(name) => a.manager.leave_room(name).await,
+        }
+        // It did not wait for the client, and the socket is gone already.
+        // The rest of the entry never follows, now that the client reads.
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let rest = client.socket.next().now_or_never();
+        assert!(matches!(rest, Some(None | Some(Err(_)))), "{scope}");
 
-        // The rest of the entry never follows, although the client now reads.
-        let rest = tokio::time::timeout(TIMEOUT, async {
-            while let Some(Ok(message)) = client.socket.next().await {
-                assert!(!message.is_binary(), "an entry arrived in {scope}");
-            }
-        });
-        rest.await.expect("the server closes the socket");
-    }
-}
-
-/// The history no longer changes once the peer it came from is blocked.
-#[tokio::test(flavor = "multi_thread")]
-async fn no_entry_is_taken_in_after_the_revocation() {
-    for round in 0..5 {
-        let a = trusting_stack("aaa").await.expect("test stack");
-        let mut client = raw_connect(a.addr, "zzz").await.expect("connect");
-        raw_handshake(&mut client, "raw", "devices")
-            .await
-            .expect("handshake");
-        // Entries of a device that stays trusted, which the blocked one passes on.
-        // They are large, so the server is likely busy with one at the moment of the revocation.
-        let flood = tokio::spawn(async move {
-            for seq in 1..1_000 {
-                let entry = peer_entry("ccc", seq, "x".repeat(MAX_ENTRY_BYTES / 16));
-                raw_send(&mut client, entry_frame(&entry)).await;
-            }
-        });
-        wait_for("the first entries", || !a.doc.entries().is_empty()).await;
-
-        a.manager.set_trusted(&id("zzz"), false).await;
-        let newest = a.doc.latest().map(|entry| entry.seq);
-        flood.abort();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        assert_eq!(
-            a.doc.latest().map(|entry| entry.seq),
-            newest,
-            "round {round}"
-        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(texts(&doc), [text], "{scope}");
     }
 }
 
 /// A device that opens connections without end is refused, and let in again once it closes some.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn connections_from_one_address_are_limited() {
-    let mut a = stack("aaa", &["zzz"]).await.expect("test stack");
+    let a = stack("aaa", &["zzz"]).await.expect("test stack");
     // An established connection counts like those that never introduce themselves.
-    let mut established = raw_connect(a.addr, "zzz").await.expect("connect");
+    let mut established = raw_connect(&a, "zzz").await.expect("connect");
     raw_handshake(&mut established, "raw", "devices")
         .await
         .expect("handshake");
-    expect_event(&mut a.events, connected_event("zzz", "raw", Scope::Devices)).await;
     let mut idle = Vec::new();
     for _ in 1..64 {
-        idle.push(raw_socket(a.addr).await.expect("a free slot"));
+        idle.push(raw_socket(&a).await.expect("a free slot"));
     }
 
     // The server refuses the next one, and closes the socket that asked.
-    let mut refused = tokio::net::TcpStream::connect(a.addr)
-        .await
-        .expect("connect");
+    let mut refused = connect_in_memory(&a);
     let request = [
         "GET /sync HTTP/1.1",
         "Host: localhost",
@@ -1878,16 +1835,14 @@ async fn connections_from_one_address_are_limited() {
     .join("\r\n");
     refused.write_all(request.as_bytes()).await.expect("send");
     let mut response = String::new();
-    tokio::time::timeout(TIMEOUT, refused.read_to_string(&mut response))
+    tokio::time::timeout(CLIENT_TIMEOUT, refused.read_to_string(&mut response))
         .await
         .expect("the server closes the socket")
         .expect("response");
     assert!(response.starts_with("HTTP/1.1 503"), "{response}");
 
-    idle.clear();
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    while raw_socket(a.addr).await.is_none() {
-        assert!(tokio::time::Instant::now() < deadline, "still refused");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // The clock moves once the server has noticed that the client is gone.
+    idle.pop();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(raw_socket(&a).await.is_some());
 }

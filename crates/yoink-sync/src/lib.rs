@@ -260,7 +260,6 @@ struct State {
     /// of a peer and scope is closed once none is left.
     open_sockets: HashMap<ConnKey, watch::Sender<()>>,
     dialers: HashMap<ConnKey, DialerHandle>,
-    keepalive: Keepalive,
 }
 
 impl State {
@@ -290,23 +289,6 @@ impl State {
             yoink_discovery::rooms_that_fit(&self.joined)
         } else {
             Vec::new()
-        }
-    }
-}
-
-/// Keepalive timing, kept in state (rather than as bare consts at the use
-/// site) so tests can shrink the intervals to something exercisable.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Keepalive {
-    pub(crate) ping_interval: Duration,
-    pub(crate) idle_timeout: Duration,
-}
-
-impl Default for Keepalive {
-    fn default() -> Self {
-        Self {
-            ping_interval: KEEPALIVE_PING_INTERVAL,
-            idle_timeout: KEEPALIVE_IDLE_TIMEOUT,
         }
     }
 }
@@ -383,17 +365,6 @@ impl SyncManager {
             manager.join_room(room);
         }
         (manager, events_rx)
-    }
-
-    /// Override keepalive timing for connections established afterwards.
-    /// Testing aid: the production defaults make the ping/idle paths take
-    /// tens of seconds to observe.
-    #[doc(hidden)]
-    pub fn set_keepalive(&self, ping_interval: Duration, idle_timeout: Duration) {
-        self.state.lock().keepalive = Keepalive {
-            ping_interval,
-            idle_timeout,
-        };
     }
 
     /// Change whether `device_id` is trusted for the `devices` scope. Under
@@ -690,8 +661,19 @@ impl SyncManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn manager(rooms: &RoomSettings) -> Arc<SyncManager> {
+        let (manager, _events) = SyncManager::new(
+            Arc::new(DocSet::new()),
+            DeviceKey::from_bytes([1; 32]),
+            "device".into(),
+            TrustSettings::default(),
+            rooms,
+        );
+        manager
+    }
 
     /// When a replacement ends early, the registry lets go of the connection before it too,
     /// whose socket can still be open for a moment.
@@ -701,13 +683,7 @@ mod tests {
             joined: HashSet::from(["attic".to_string()]),
             announce: true,
         };
-        let (manager, _events) = SyncManager::new(
-            Arc::new(DocSet::new()),
-            DeviceKey::from_bytes([1; 32]),
-            "device".into(),
-            TrustSettings::default(),
-            &rooms,
-        );
+        let manager = manager(&rooms);
         for scope in [Scope::Devices, Scope::room("attic")] {
             let mut revocation = std::pin::pin!(async {
                 match &scope {
